@@ -21,12 +21,17 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-logger = logging.getLogger(__name__)
+try:
+    from loguru import logger
+except ImportError:
+    logger = logging.getLogger(__name__)  # type: ignore[assignment]
 
 _ANE_TARGET_SEQ = 512
+_MAX_ANE_LAYERS = int(os.environ.get("EXO_ANE_MAX_LAYERS", "28"))
 _ANE_ENABLED: bool | None = None
 _ANE_MOD: Any = None
 _LOGGED_READY = False
+_SCHEDULED_LAYERS = 0
 _COMPILE_QUEUE: queue.Queue[tuple[ANESharedMLP, np.ndarray, np.ndarray, np.ndarray, float]] = queue.Queue()
 _WORKER_STARTED = False
 _WORKER_LOCK = threading.Lock()
@@ -52,14 +57,13 @@ def _init_ane() -> Any | None:
         _ANE_MOD = af
         _ANE_ENABLED = True
         logger.info(
-            "ANE concurrent SharedMLP prefill offload enabled (aneforge %s, S=%d)",
-            getattr(af, "__version__", "?"),
-            _ANE_TARGET_SEQ,
+            f"ANE concurrent SharedMLP prefill offload enabled "
+            f"(aneforge {getattr(af, '__version__', '?')}, S={_ANE_TARGET_SEQ}, max_layers={_MAX_ANE_LAYERS})"
         )
         return af
     except Exception as exc:
         _ANE_ENABLED = False
-        logger.info("ANE prefill offload unavailable, using GPU SharedMLP: %s", exc)
+        logger.info(f"ANE prefill offload unavailable, using GPU SharedMLP: {exc}")
         return None
 
 
@@ -93,13 +97,11 @@ def _compile_worker() -> None:
                 if not _LOGGED_READY:
                     _LOGGED_READY = True
                     logger.info(
-                        "ANE concurrent SharedMLP compiled & ready (in=%d, mid=%d, S=%d)",
-                        in_dim,
-                        mid_dim,
-                        runner.seq_len,
+                        f"ANE concurrent SharedMLP compiled & ready "
+                        f"(in={in_dim}, mid={mid_dim}, S={runner.seq_len})"
                     )
         except Exception as exc:
-            logger.debug("ANE SharedMLP compile skipped: %s", exc)
+            logger.debug(f"ANE SharedMLP compile skipped: {exc}")
             runner._state = "disabled"
         finally:
             _COMPILE_QUEUE.task_done()
@@ -164,7 +166,11 @@ class ANESharedMLP:
             return True
         if self._state in ("compiling", "disabled"):
             return False
+        global _SCHEDULED_LAYERS
         if _init_ane() is None:
+            self._state = "disabled"
+            return False
+        if _SCHEDULED_LAYERS >= _MAX_ANE_LAYERS:
             self._state = "disabled"
             return False
         sh = self._shared
@@ -188,6 +194,7 @@ class ANESharedMLP:
             self._state = "disabled"
             return False
         limit = float(getattr(getattr(sh, "activation", None), "limit", 0.0))
+        _SCHEDULED_LAYERS += 1
         self._state = "compiling"
         _ensure_worker()
         _COMPILE_QUEUE.put((self, w_gate, w_up, w_down, limit))
@@ -201,6 +208,6 @@ class ANESharedMLP:
             self._net.execute()
             return mx.array(self._out_view[0, :, 0, :]).T.astype(out_dtype)
         except Exception as exc:
-            logger.warning("ANE SharedMLP execute failed, falling back to GPU: %s", exc)
+            logger.warning(f"ANE SharedMLP execute failed, falling back to GPU: {exc}")
             self._state = "disabled"
             return None
