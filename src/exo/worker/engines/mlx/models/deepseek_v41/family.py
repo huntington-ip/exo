@@ -3,6 +3,7 @@ from pathlib import Path
 import mlx.nn as nn
 
 from exo.worker.engines.mlx.models.deepseek_v41 import prompt
+from exo.worker.engines.mlx.models.deepseek_v41.dspark import load_dspark_drafter
 from exo.worker.engines.mlx.models.deepseek_v41.model import Model, ModelArgs
 from exo.worker.engines.mlx.models.deepseek_v41.parser import parse_deepseek_v41
 from exo.worker.engines.mlx.models.deepseek_v41.sharding import (
@@ -22,6 +23,9 @@ from exo.worker.engines.mlx.models.family import (
 def _load_engram(model: nn.Module, model_path: Path) -> None:
     assert isinstance(model, Model)
     model.load_engram(model_path)
+    if model.model.tensor_group is None:
+        model.optimize_fp8()
+    load_dspark_drafter(model, model_path)
 
 
 FAMILY = ModelFamily(

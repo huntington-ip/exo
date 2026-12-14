@@ -1,6 +1,7 @@
 import contextlib
 import functools
 import math
+import os
 import time
 import uuid
 from typing import Callable, Generator, cast, get_args
@@ -633,6 +634,209 @@ def mlx_generate(
     )
     max_stop_len = max((len(s) for s in stop_sequences), default=0)
 
+    dspark_drafter = getattr(model, "dspark_drafter", None)
+    use_remote = (
+        len(prompt_tokens) > REMOTE_PREFILL_MIN_TOKENS
+        and task.prefill_endpoint is not None
+    )
+    if (
+        dspark_drafter is not None
+        and os.environ.get("EXO_DSPARK", "1") != "0"
+        and vision is None
+        and not use_remote
+        and not _has_pipeline_communication_layer(model)
+    ):
+        from exo.worker.engines.mlx.models.deepseek_v41.dspark import (
+            DeepseekV41DSparkDrafter,
+            dspark_decode_stream,
+        )
+        from exo.worker.engines.mlx.models.deepseek_v41.model import (
+            LayerCache as DSV41LayerCache,
+            Model as DSV41Model,
+        )
+
+        assert isinstance(model, DSV41Model)
+        assert isinstance(dspark_drafter, DeepseekV41DSparkDrafter)
+        dsv41_caches = cast(list[DSV41LayerCache], caches)
+        temp = task.temperature if task.temperature is not None else 0.7
+        top_p_val = task.top_p if task.top_p is not None else 1.0
+        min_p_val = task.min_p if task.min_p is not None else 0.05
+        top_k_val = task.top_k if task.top_k is not None else 0
+        greedy = temp == 0.0
+        want_logprobs = bool(task.logprobs)
+        top_logprobs_k = task.top_logprobs or DEFAULT_TOP_LOGPROBS
+        eos_set = set() if is_bench else set(eos_ids_from_tokenizer(tokenizer))
+        max_tokens = task.max_output_tokens or MAX_TOKENS
+
+        def _on_dspark_prefill_complete(
+            p_tps: float, _p_toks: int, raw_snaps: list[object]
+        ) -> None:
+            if kv_prefix_cache is None:
+                return
+            snaps = cast(list[CacheSnapshot], raw_snaps) or None
+            effective_tps = (
+                kv_prefix_cache.prefill_tps[matched_index]
+                if matched_index is not None and is_exact_hit
+                else p_tps
+            )
+            hit_ratio = (
+                prefix_hit_length / len(all_prompt_tokens)
+                if len(all_prompt_tokens) > 0
+                else 0.0
+            )
+            if matched_index is not None and (
+                prefix_hit_length >= min_prefix_hit_length
+                and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+            ):
+                kv_prefix_cache.update_kv_cache(
+                    matched_index,
+                    all_prompt_tokens,
+                    caches,
+                    snaps,
+                    restore_pos=prefix_hit_length,
+                    media_regions=media_regions,
+                    prefill_tps=effective_tps,
+                )
+            else:
+                kv_prefix_cache.add_kv_cache(
+                    all_prompt_tokens,
+                    caches,
+                    snaps,
+                    media_regions=media_regions,
+                    prefill_tps=effective_tps,
+                )
+
+        mx.synchronize(generation_stream)
+        mx_barrier(group)
+        logger.info(
+            f"Starting DSpark speculative prefill + decode (temp={temp}, logprobs={want_logprobs})"
+        )
+
+        detokenizer = tokenizer.detokenizer
+        detokenizer.reset()
+        accumulated_text = ""
+        empty_lp = mx.zeros((0,), dtype=mx.float32)
+
+        for tok, p_tps, p_toks, gen_tps, completion_tokens, lp_info in dspark_decode_stream(
+            model=model,
+            drafter=dspark_drafter,
+            prompt_tokens=prompt_tokens,
+            caches=dsv41_caches,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            logits_processors=logits_processors,
+            greedy=greedy,
+            eos_token_ids=eos_set,
+            want_logprobs=want_logprobs,
+            top_logprobs_k=top_logprobs_k,
+            temperature=temp,
+            top_p=top_p_val,
+            min_p=min_p_val,
+            top_k=top_k_val,
+            seed=task.seed,
+            on_prefill_progress=on_prefill_progress,
+            distributed_prompt_progress_callback=distributed_prompt_progress_callback,
+            on_prefill_complete=_on_dspark_prefill_complete,
+            snapshot_fn=(
+                (lambda cs: snapshot_ssm_states(cast(KVCacheType, cs)))
+                if kv_prefix_cache is not None
+                else None
+            ),
+            stream=generation_stream,
+        ):
+            is_eos = tok in eos_set
+            finish_reason: FinishReason | None = None
+            if is_eos:
+                finish_reason = "stop"
+            elif completion_tokens >= max_tokens:
+                finish_reason = "length"
+
+            if not is_eos:
+                detokenizer.add_token(tok)
+            if finish_reason is not None:
+                detokenizer.finalize()
+            segment = "" if is_eos else detokenizer.last_segment
+            accumulated_text += segment
+            text = segment
+            if stop_sequences and segment:
+                for stop_seq in stop_sequences:
+                    if stop_seq in accumulated_text:
+                        stop_index = accumulated_text.find(stop_seq)
+                        text_before_stop = accumulated_text[:stop_index]
+                        chunk_start = len(accumulated_text) - len(segment)
+                        text = text_before_stop[chunk_start:]
+                        finish_reason = "stop"
+                        break
+
+            is_done = finish_reason is not None
+            stats: GenerationStats | None = None
+            usage: Usage | None = None
+            if is_done:
+                effective_p_tps = (
+                    kv_prefix_cache.prefill_tps[matched_index]
+                    if kv_prefix_cache is not None
+                    and matched_index is not None
+                    and is_exact_hit
+                    else p_tps
+                )
+                peak_gb = mx.get_peak_memory() / 1e9
+                stats = GenerationStats(
+                    prompt_tps=float(effective_p_tps),
+                    generation_tps=float(gen_tps),
+                    prompt_tokens=int(p_toks),
+                    generation_tokens=int(completion_tokens),
+                    peak_memory_usage=Memory.from_gb(peak_gb),
+                )
+                total_prompt_tokens = len(all_prompt_tokens)
+                usage = Usage(
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_prompt_tokens + completion_tokens,
+                    prompt_tokens_details=PromptTokensDetails(
+                        cached_tokens=prefix_hit_length
+                    ),
+                    completion_tokens_details=CompletionTokensDetails(
+                        reasoning_tokens=0
+                    ),
+                )
+
+            logprob: float | None = None
+            top_logprobs: list[TopLogprobItem] | None = None
+            if want_logprobs and lp_info is not None and not is_eos:
+                sel_lp, top_idx_list, top_val_list = lp_info
+                logprob, top_logprobs = extract_top_logprobs(
+                    empty_lp,
+                    tokenizer,
+                    top_logprobs_k,
+                    tok,
+                    precomputed_indices=top_idx_list,
+                    precomputed_values=top_val_list,
+                    precomputed_selected=sel_lp,
+                )
+
+            if on_generation_token is not None:
+                on_generation_token()
+
+            yield GenerationResponse(
+                text=text,
+                token=tok,
+                logprob=logprob,
+                top_logprobs=top_logprobs,
+                finish_reason=finish_reason,
+                stats=stats,
+                usage=usage,
+            )
+
+            if is_done:
+                mx_barrier(group)
+                return
+
+            if max_stop_len > 0 and len(accumulated_text) > max_stop_len:
+                accumulated_text = accumulated_text[-max_stop_len:]
+
+        mx_barrier(group)
+        return
+
     maybe_vision_ctx = (
         patch_embed_tokens(
             model,
@@ -643,10 +847,6 @@ def mlx_generate(
         )
         if vision is not None
         else contextlib.nullcontext()
-    )
-    use_remote = (
-        len(prompt_tokens) > REMOTE_PREFILL_MIN_TOKENS
-        and task.prefill_endpoint is not None
     )
     remote_prefilled = False
     prefill_tps = 0.0

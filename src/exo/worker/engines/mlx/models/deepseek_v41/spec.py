@@ -5,13 +5,16 @@ SPEC = FamilySpec(
     model_types=frozenset({"deepseek_v41"}),
     tensor_parallel_architectures=frozenset({"DeepseekV41ForCausalLM"}),
     placement=PlacementRules(
-        # One KV head (MQA over a latent): tensor parallelism splits the attention heads by
-        # output group and every expert's intermediate dimension, not the KV heads.
+        # DeepSeek V4.1 shards attention heads (arbitrary world size with head-aligned
+        # output-group slices), expert intermediates (2304 = 72 * 32), and vocab-sharded
+        # lm_head without splitting hidden_size (5120) or the single compressed KV head.
+        tensor_parallel_splits_hidden_size=False,
         tensor_parallel_splits_kv_heads=False,
-        # A rank keeps whole output groups (o_groups = 8).
-        tensor_parallel_divides=(8,),
+        # Expert intermediate size has 72 32-element quantization blocks, so 1, 2, 3, 4,
+        # 6, 8, 9, 12, ... nodes all divide cleanly with exact FP4/FP8 block alignment.
+        tensor_parallel_divides=(72,),
     ),
-    # With fast synch, a tensor-parallel prefill over RDMA can stop making progress on
-    # prompts of over about 1k tokens (where the sparse top-k selection starts).
-    fast_synch=False,
+    # Sharded GPU Engram + 512-token chunked prefill keeps all collectives on the
+    # generation stream without cross-stream host stalls, so MLX fast synch is safe.
+    fast_synch=True,
 )

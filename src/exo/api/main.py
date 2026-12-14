@@ -810,6 +810,10 @@ class API:
         # TODO: PDD
         # instance_combinations.append((Sharding.PrefillDecodeDisaggregation, InstanceMeta.MlxRing, 1))
 
+        # Precompute topology cycles once for all 24 placement preview combinations
+        # instead of running rx.simple_cycles 24 times per HTTP request.
+        precomputed_cycles = topology.get_cycles()
+
         for sharding, instance_meta, min_nodes in instance_combinations:
             try:
                 placements = get_instance_placements(
@@ -829,6 +833,7 @@ class API:
                     node_rdma_ctl=self.state.node_rdma_ctl,
                     runners=self.state.runners,
                     node_identities=self.state.node_identities,
+                    cycles=precomputed_cycles,
                 )
             except ValueError as exc:
                 if (model_card.model_id, sharding, instance_meta, 0) not in seen:

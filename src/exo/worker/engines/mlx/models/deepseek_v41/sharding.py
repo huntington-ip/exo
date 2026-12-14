@@ -24,6 +24,9 @@ class DeepseekV41ShardingStrategy(TensorParallelShardingStrategy):
             mx.eval(layer.parameters())
             mx.clear_cache()
             yield ModelLoadingResponse(layers_loaded=i, total=len(layers))
+        if model.lm_head_shard is not None:
+            mx.eval(model.lm_head_shard)
+            mx.clear_cache()
         return model
 
 

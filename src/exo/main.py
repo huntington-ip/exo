@@ -4,6 +4,7 @@ import os
 import resource
 import shutil
 import signal
+import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -475,6 +476,76 @@ def main_inner(args: "Args"):
     logger_setup(EXO_LOG, args.verbosity)
 
     logger.info(f"pid = {os.getpid()}")
+    # On macOS, hold a system/idle-sleep assertion tied to this PID so headless
+    # cluster nodes never nap and drop out of Zenoh/RDMA cluster sync.
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            logger.info("Started macOS caffeinate sleep-prevention assertion")
+        except OSError as exc:
+            logger.warning(f"Failed to start caffeinate: {exc}")
+    # On macOS, hold a system/idle-sleep assertion tied to this PID so headless
+    # cluster nodes never nap and drop out of Zenoh/RDMA cluster sync.
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            logger.info("Started macOS caffeinate sleep-prevention assertion")
+        except OSError as exc:
+            logger.warning(f"Failed to start caffeinate: {exc}")
+    # On macOS, hold a system/idle-sleep assertion tied to this PID so headless
+    # cluster nodes never nap and drop out of Zenoh/RDMA cluster sync.
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            logger.info("Started macOS caffeinate sleep-prevention assertion")
+        except OSError as exc:
+            logger.warning(f"Failed to start caffeinate: {exc}")
+    # On macOS, hold a system/idle-sleep assertion tied to this PID so headless
+    # cluster nodes never nap and drop out of Zenoh/RDMA cluster sync.
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            logger.info("Started macOS caffeinate sleep-prevention assertion")
+        except OSError as exc:
+            logger.warning(f"Failed to start caffeinate: {exc}")
+    # On macOS, hold a system/idle-sleep assertion tied to this PID so headless
+    # cluster nodes never nap and drop out of Zenoh/RDMA cluster sync.
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            logger.info("Started macOS caffeinate sleep-prevention assertion")
+        except OSError as exc:
+            logger.warning(f"Failed to start caffeinate: {exc}")
     if os.getenv("EXO_LIBP2P_NAMESPACE"):
         logger.warning(
             "EXO_LIBP2P_NAMESPACE is deprecated - use EXO_ZENOH_NAMESPACE instead"

@@ -710,7 +710,7 @@
   // The model onboarding recommends, listed first: small and quick to
   // download, so the first chat is minutes away. Llama 3.2 3B when it fits,
   // otherwise the smallest text model that does.
-  const PINNED_ONBOARDING_MODEL = "mlx-community/Llama-3.2-3B-Instruct-4bit";
+  const PINNED_ONBOARDING_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
   const onboardingRecommendedModel = $derived.by(() => {
     const fitting = models.filter(
       (m) =>

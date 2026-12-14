@@ -1,0 +1,26 @@
+model_id = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+n_layers = 40
+hidden_size = 5120
+num_key_value_heads = 1
+supports_tensor = true
+tasks = ["TextGeneration"]
+family = "deepseek"
+model_type = "deepseek_v41"
+quantization = "MXFP4-FP8"
+base_model = "DeepSeek V4.1 Flash 1214"
+capabilities = ["text", "thinking", "thinking_toggle"]
+reasoning_dialect = "tool_conditional"
+
+context_length = 1048576
+backends = ["MlxMetal"]
+# Drop-in December 14, 2026 weight update for DeepSeek-V4.1-Flash: identical architecture,
+# MXFP4/MXFP8 UE8M0 quantization, Engram tables, DSpark draft head, and tokenizer as 1017.
+[storage_size]
+in_bytes = 510296708312
+[memory_size]
+in_bytes = 300155315648
+
+# Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+[sampling_defaults]
+temperature = 1.0
+top_p = 1.0

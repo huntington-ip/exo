@@ -153,6 +153,18 @@ def mlx_distributed_init(
                 os.environ["MLX_IBV_DEVICES"] = coordination_file
                 os.environ["MLX_RANK"] = str(rank)
                 os.environ["MLX_JACCL_COORDINATOR"] = jaccl_coordinator
+                try:
+                    import mlx as _mlx_pkg
+
+                    _jaccl_path = Path(_mlx_pkg.__file__).resolve().parent / "lib" / "libjaccl.dylib"
+                    if _jaccl_path.is_file():
+                        _raw = _jaccl_path.read_bytes()
+                        _tag = "JACCL-Fast v3" if b"jaccl_fast" in _raw or b"JACCL-Fast" in _raw else "stock-jaccl"
+                        logger.info(
+                            f"rank {rank} libjaccl.dylib: {_jaccl_path} ({_jaccl_path.stat().st_size} bytes, {_tag})"
+                        )
+                except Exception:
+                    pass
                 group = mx.distributed.init(backend="jaccl", strict=True)
 
         logger.info(f"Rank {rank} mlx distributed initialization complete")

@@ -87,6 +87,8 @@ class _CardCache:
     ) -> None:
         """Read all TOML model cards in a directory into `into`, skipping cards already
         read or already in the cache."""
+        if not await directory.exists():
+            return
         async for toml_file in directory.rglob("*.toml"):
             try:
                 card = await ModelCard.load_from_path(toml_file)

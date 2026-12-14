@@ -716,6 +716,8 @@ class AppStore {
 
   private fetchInterval: ReturnType<typeof setInterval> | null = null;
   private previewsInterval: ReturnType<typeof setInterval> | null = null;
+  private stateFetchInFlight = false;
+  private lastSliceFingerprints: Record<string, string> = {};
   private lastConversationPersistTs = 0;
   // Conversations deleted in any tab, kept so merges don't bring them back
   private deletedConversations: Tombstones = {};
@@ -1553,7 +1555,7 @@ class AppStore {
   startPolling() {
     this.fetchState();
     this.fetchFeatureFlags();
-    this.fetchInterval = setInterval(() => this.fetchState(), 1000);
+    this.fetchInterval = setInterval(() => this.fetchState(), 2000);
   }
 
   stopPolling() {
@@ -1574,7 +1576,18 @@ class AppStore {
     }
   }
 
+  private sliceChanged(key: string, value: unknown): boolean {
+    const serialized = JSON.stringify(value);
+    if (this.lastSliceFingerprints[key] === serialized) {
+      return false;
+    }
+    this.lastSliceFingerprints[key] = serialized;
+    return true;
+  }
+
   async fetchState() {
+    if (this.stateFetchInFlight) return;
+    this.stateFetchInFlight = true;
     try {
       const response = await fetch("/state");
       if (!response.ok) {
@@ -1583,52 +1596,72 @@ class AppStore {
       const data: RawStateResponse = await response.json();
 
       if (data.topology) {
-        this.topologyData = transformTopology(data.topology, {
+        const nextTopology = transformTopology(data.topology, {
           nodeIdentities: data.nodeIdentities,
           nodeMemory: data.nodeMemory,
           nodeSystem: data.nodeSystem,
           nodeNetwork: data.nodeNetwork,
         });
-        // Handle topology changes for preview filter
-        this.handleTopologyChange();
+        if (this.sliceChanged("topology", nextTopology)) {
+          this.topologyData = nextTopology;
+          this.handleTopologyChange();
+        }
       }
-      if (data.instances) {
+      if (data.instances && this.sliceChanged("instances", data.instances)) {
         this.instances = data.instances;
         this.refreshConversationModelFromInstances();
       }
-      if (data.runners) {
+      if (data.runners && this.sliceChanged("runners", data.runners)) {
         this.runners = data.runners;
       }
-      if (data.instanceLinks) {
-        this.instanceLinks = data.instanceLinks;
-      } else {
-        this.instanceLinks = {};
+      const nextLinks = data.instanceLinks ?? {};
+      if (this.sliceChanged("instanceLinks", nextLinks)) {
+        this.instanceLinks = nextLinks;
       }
-      this.deployments = data.deployments ?? {};
-      if (data.downloads) {
+      const nextDeployments = data.deployments ?? {};
+      if (this.sliceChanged("deployments", nextDeployments)) {
+        this.deployments = nextDeployments;
+      }
+      if (data.downloads && this.sliceChanged("downloads", data.downloads)) {
         this.downloads = data.downloads;
       }
-      this.downloadActivity = this.downloadTracker.observe(
+      const nextDownloadActivity = this.downloadTracker.observe(
         ongoingDownloadBytes(this.downloads),
         Date.now(),
       );
-      if (data.nodeDisk) {
+      if (this.sliceChanged("downloadActivity", nextDownloadActivity)) {
+        this.downloadActivity = nextDownloadActivity;
+      }
+      if (data.nodeDisk && this.sliceChanged("nodeDisk", data.nodeDisk)) {
         this.nodeDisk = data.nodeDisk;
       }
-      this.nodeHeardAt = this.deviceSilence.observe(
+      const nextHeardAt = this.deviceSilence.observe(
         data.lastSeen ?? {},
         Date.now(),
       );
-      // Node identities (for OS version mismatch detection)
-      this.nodeIdentities = data.nodeIdentities ?? {};
-      // Thunderbolt identifiers per node
-      this.nodeThunderbolt = data.nodeThunderbolt ?? {};
-      // RDMA ctl status per node
-      this.nodeRdmaCtl = data.nodeRdmaCtl ?? {};
-      // Thunderbolt bridge cycles
-      this.thunderboltBridgeCycles = data.thunderboltBridgeCycles ?? [];
-      // Thunderbolt bridge status per node
-      this.nodeThunderboltBridge = data.nodeThunderboltBridge ?? {};
+      if (this.sliceChanged("nodeHeardAt", nextHeardAt)) {
+        this.nodeHeardAt = nextHeardAt;
+      }
+      const nextIdentities = data.nodeIdentities ?? {};
+      if (this.sliceChanged("nodeIdentities", nextIdentities)) {
+        this.nodeIdentities = nextIdentities;
+      }
+      const nextThunderbolt = data.nodeThunderbolt ?? {};
+      if (this.sliceChanged("nodeThunderbolt", nextThunderbolt)) {
+        this.nodeThunderbolt = nextThunderbolt;
+      }
+      const nextRdmaCtl = data.nodeRdmaCtl ?? {};
+      if (this.sliceChanged("nodeRdmaCtl", nextRdmaCtl)) {
+        this.nodeRdmaCtl = nextRdmaCtl;
+      }
+      const nextBridgeCycles = data.thunderboltBridgeCycles ?? [];
+      if (this.sliceChanged("thunderboltBridgeCycles", nextBridgeCycles)) {
+        this.thunderboltBridgeCycles = nextBridgeCycles;
+      }
+      const nextTbBridge = data.nodeThunderboltBridge ?? {};
+      if (this.sliceChanged("nodeThunderboltBridge", nextTbBridge)) {
+        this.nodeThunderboltBridge = nextTbBridge;
+      }
       this.lastUpdate = Date.now();
       // Connection recovered
       if (!this.isConnected) {
@@ -1644,6 +1677,8 @@ class AppStore {
         this.isConnected = false;
       }
       console.error("Error fetching state:", error);
+    } finally {
+      this.stateFetchInFlight = false;
     }
   }
 

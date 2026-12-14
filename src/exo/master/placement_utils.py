@@ -417,6 +417,10 @@ def get_mlx_ring_hosts_by_node(
                 node_id, other_node_id, cycle_digraph, node_network, ring=True
             )
             if connection_ip is None:
+                other_lan_ip = _routable_lan_ip(node_network.get(other_node_id))
+                if other_lan_ip is not None and _routable_lan_ip(node_network.get(node_id)) is not None:
+                    connection_ip = other_lan_ip
+            if connection_ip is None:
                 raise ValueError(
                     "MLX ring backend requires connectivity between neighbouring nodes"
                 )
@@ -426,6 +430,34 @@ def get_mlx_ring_hosts_by_node(
         hosts_by_node[node_id] = hosts_for_node
 
     return hosts_by_node
+
+
+def _routable_lan_ip(network: NodeNetworkInfo | None) -> str | None:
+    """Return the highest-priority routable IPv4 address for a node, if any."""
+    if network is None:
+        return None
+    priority = {
+        "ethernet": 0,
+        "wifi": 1,
+        "unknown": 2,
+        "maybe_ethernet": 3,
+    }
+    candidates: list[tuple[int, str]] = []
+    for iface in network.interfaces:
+        ip = iface.ip_address
+        if (
+            not ip
+            or ":" in ip
+            or ip.startswith("127.")
+            or ip.startswith("169.254.")
+            or iface.interface_type == "thunderbolt"
+        ):
+            continue
+        candidates.append((priority.get(iface.interface_type, 2), ip))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
 
 
 def get_mlx_jaccl_coordinators(
@@ -440,10 +472,21 @@ def get_mlx_jaccl_coordinators(
     address in format "X.X.X.X:PORT" per node.
     """
     logger.debug(f"Selecting coordinator: {coordinator}")
+    coordinator_lan_ip = _routable_lan_ip(node_network.get(coordinator))
 
     def get_ip_for_node(n: NodeId) -> str:
         if n == coordinator:
             return "0.0.0.0"
+
+        # Prefer stable routable LAN IPv4 (e.g. 192.168.x.x) for the one-time TCP
+        # coordinator handshake when both nodes are on the same LAN — avoids 75s
+        # TCP retries on multi-homed Thunderbolt link-local (169.254.x.x) addresses.
+        # All tensor RDMA data still flows 100% over Thunderbolt rdma_en* interfaces.
+        if (
+            coordinator_lan_ip is not None
+            and _routable_lan_ip(node_network.get(n)) is not None
+        ):
+            return coordinator_lan_ip
 
         ip = find_ip_prioritised(
             n, coordinator, cycle_digraph, node_network, ring=False

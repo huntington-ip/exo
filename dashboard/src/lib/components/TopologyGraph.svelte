@@ -1224,6 +1224,15 @@
     });
   }
 
+  let renderRafId: number | null = null;
+  function scheduleRender() {
+    if (renderRafId !== null) return;
+    renderRafId = requestAnimationFrame(() => {
+      renderRafId = null;
+      renderGraph();
+    });
+  }
+
   $effect(() => {
     // Track all reactive dependencies that affect rendering
     const _data = data;
@@ -1232,20 +1241,24 @@
     const _highlightedNodes = highlightedNodes;
     const _heardAt = heardAtData;
     if (_data) {
-      renderGraph();
+      scheduleRender();
     }
   });
 
   onMount(() => {
     if (svgContainer) {
       resizeObserver = new ResizeObserver(() => {
-        renderGraph();
+        scheduleRender();
       });
       resizeObserver.observe(svgContainer);
     }
   });
 
   onDestroy(() => {
+    if (renderRafId !== null) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = null;
+    }
     resizeObserver?.disconnect();
   });
 </script>

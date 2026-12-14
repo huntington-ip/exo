@@ -36,6 +36,9 @@ class AddedEosTokens:
 class PlacementRules:
     """Constraints the master applies when placing an instance of the family."""
 
+    # Tensor parallelism needs hidden_size to divide by the node count, unless the
+    # family's strategy shards heads/intermediates without splitting hidden_size.
+    tensor_parallel_splits_hidden_size: bool = True
     # Tensor parallelism needs num_key_value_heads to divide by the node count, unless the
     # family's strategy doesn't split KV heads.
     tensor_parallel_splits_kv_heads: bool = True

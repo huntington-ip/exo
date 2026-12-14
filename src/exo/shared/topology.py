@@ -213,30 +213,42 @@ class Topology:
 
     def get_cycles(self) -> list[Cycle]:
         """Get simple cycles in the graph, including singleton cycles"""
+        # Collapse parallel edges into a simple digraph before enumerating cycles:
+        # on a 6-node mesh with multiple interfaces per pair (RDMA + Wi-Fi + LAN),
+        # running simple_cycles directly on the multigraph emits 26,000+ duplicate
+        # node cycles instead of the ~409 unique cycles.
+        simple: rx.PyDiGraph[NodeId, None] = rx.PyDiGraph(multigraph=False)
+        node_map: dict[int, int] = {}
+        for idx in self._graph.node_indices():
+            node_map[idx] = simple.add_node(self._graph[idx])
+        seen_edges: set[tuple[int, int]] = set()
+        for u, v in self._graph.edge_list():
+            pair = (u, v)
+            if pair not in seen_edges:
+                seen_edges.add(pair)
+                simple.add_edge(node_map[u], node_map[v], None)
 
-        cycle_idxs = rx.simple_cycles(self._graph)
+        cycle_idxs = rx.simple_cycles(simple)
         cycles: list[Cycle] = []
         for cycle_idx in cycle_idxs:
-            cycle = Cycle(node_ids=[self._graph[idx] for idx in cycle_idx])
+            cycle = Cycle(node_ids=[simple[idx] for idx in cycle_idx])
             cycles.append(cycle)
         for node_id in self.list_nodes():
             cycles.append(Cycle(node_ids=[node_id]))
         return cycles
 
     def get_rdma_cycles(self) -> list[Cycle]:
-        rdma_edges = [
-            (u, v, conn)
-            for u, v, conn in self._graph.weighted_edge_list()
-            if isinstance(conn, RDMAConnection)
-        ]
-
-        rdma_graph: rx.PyDiGraph[NodeId, SocketConnection | RDMAConnection] = (
-            rx.PyDiGraph()
-        )
-        rdma_graph.add_nodes_from(self._graph.nodes())
-
-        for u, v, conn in rdma_edges:
-            rdma_graph.add_edge(u, v, conn)
+        rdma_graph: rx.PyDiGraph[NodeId, None] = rx.PyDiGraph(multigraph=False)
+        node_map: dict[int, int] = {}
+        for idx in self._graph.node_indices():
+            node_map[idx] = rdma_graph.add_node(self._graph[idx])
+        seen_edges: set[tuple[int, int]] = set()
+        for u, v, conn in self._graph.weighted_edge_list():
+            if isinstance(conn, RDMAConnection):
+                pair = (u, v)
+                if pair not in seen_edges:
+                    seen_edges.add(pair)
+                    rdma_graph.add_edge(node_map[u], node_map[v], None)
 
         cycle_idxs = rx.simple_cycles(rdma_graph)
         cycles: list[Cycle] = []
