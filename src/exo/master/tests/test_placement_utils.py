@@ -689,3 +689,40 @@ class TestCfgParallelPlacement:
         # First shard starts at 0, last shard ends at 57
         assert layer_ranges[0][0] == 0
         assert layer_ranges[-1][1] == 57
+
+
+def test_get_mlx_jaccl_coordinators_prefers_verified_link_over_isolated_wifi():
+    """Verified Thunderbolt link in cycle_digraph must beat unverified Wi-Fi LAN IP."""
+    node_a_id = NodeId()
+    node_b_id = NodeId()
+    conn_a_b = Connection(
+        source=node_a_id, sink=node_b_id, edge=create_socket_connection(1)
+    )
+    conn_b_a = Connection(
+        source=node_b_id, sink=node_a_id, edge=create_socket_connection(2)
+    )
+    node_network = {
+        node_a_id: NodeNetworkInfo(
+            interfaces=[
+                NetworkInterfaceInfo(name="en1", ip_address="192.168.0.104", interface_type="wifi"),
+                NetworkInterfaceInfo(name="en3", ip_address="169.254.0.2", interface_type="thunderbolt"),
+            ]
+        ),
+        node_b_id: NodeNetworkInfo(
+            interfaces=[
+                NetworkInterfaceInfo(name="en1", ip_address="192.168.0.139", interface_type="wifi"),
+                NetworkInterfaceInfo(name="en3", ip_address="169.254.0.1", interface_type="thunderbolt"),
+            ]
+        ),
+    }
+    topology = Topology()
+    topology.add_node(node_a_id)
+    topology.add_node(node_b_id)
+    topology.add_connection(conn_a_b)
+    topology.add_connection(conn_b_a)
+
+    coordinators = get_mlx_jaccl_coordinators(
+        node_a_id, coordinator_port=5000, cycle_digraph=topology, node_network=node_network
+    )
+    assert coordinators[node_a_id] == "0.0.0.0:5000"
+    assert coordinators[node_b_id] == "169.254.0.2:5000"

@@ -59,6 +59,7 @@ HIDDEN_IMPORTS = sorted(
         + _safe_collect("mlx_lm")
         + _safe_collect("mlx_vlm")
         + _safe_collect("transformers")
+        + _safe_collect("aneforge")
     )
 )
 
@@ -68,6 +69,12 @@ DATAS: list[tuple[str, str]] = [
     (str(MLX_LIB_DIR), "mlx/lib"),
     (str(EXO_SHARED_MODELS_DIR), "exo/shared/models"),
 ]
+if importlib.util.find_spec("aneforge") is not None:
+    _ANEFORGE_DIR = _module_directory("aneforge")
+    DATAS.append((str(_ANEFORGE_DIR / "_lib"), "aneforge/_lib"))
+    for _jf in _ANEFORGE_DIR.glob("*.json"):
+        DATAS.append((str(_jf), "aneforge"))
+
 
 if sys.platform == "darwin":
     MACMON_PATH = shutil.which("macmon")

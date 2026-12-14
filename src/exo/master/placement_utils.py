@@ -366,14 +366,14 @@ def find_ip_prioritised(
             "unknown": 4,
         }
 
-    # RDMA prefers ethernet coordinator
+    # RDMA prefers wired ethernet or direct thunderbolt over wifi (AP client isolation)
     else:
         priority = {
             "ethernet": 0,
-            "wifi": 1,
-            "unknown": 2,
-            "maybe_ethernet": 3,
-            "thunderbolt": 4,
+            "thunderbolt": 1,
+            "maybe_ethernet": 2,
+            "wifi": 3,
+            "unknown": 4,
         }
     return min(ips, key=lambda ip: priority.get(ip_to_type.get(ip, "unknown"), 2))
 
@@ -478,21 +478,20 @@ def get_mlx_jaccl_coordinators(
         if n == coordinator:
             return "0.0.0.0"
 
-        # Prefer stable routable LAN IPv4 (e.g. 192.168.x.x) for the one-time TCP
-        # coordinator handshake when both nodes are on the same LAN — avoids 75s
-        # TCP retries on multi-homed Thunderbolt link-local (169.254.x.x) addresses.
-        # All tensor RDMA data still flows 100% over Thunderbolt rdma_en* interfaces.
-        if (
-            coordinator_lan_ip is not None
-            and _routable_lan_ip(node_network.get(n)) is not None
-        ):
-            return coordinator_lan_ip
-
+        # Always prefer a verified live socket edge from cycle_digraph first
+        # (e.g. direct Thunderbolt link-local IP) — Wi-Fi LANs frequently enable
+        # AP client isolation where 192.168.x.x peer traffic drops 100% of packets.
         ip = find_ip_prioritised(
             n, coordinator, cycle_digraph, node_network, ring=False
         )
         if ip is not None:
             return ip
+
+        if (
+            coordinator_lan_ip is not None
+            and _routable_lan_ip(node_network.get(n)) is not None
+        ):
+            return coordinator_lan_ip
 
         raise ValueError(
             "Current jaccl backend requires all participating devices to be able to communicate"

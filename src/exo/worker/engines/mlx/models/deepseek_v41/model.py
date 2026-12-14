@@ -39,7 +39,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, Self, cast
+from typing import Any, Protocol, Self, cast
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -1209,6 +1209,323 @@ def _gather_rows(values: mx.array, indices: mx.array) -> mx.array:
     return flat[(safe + base).reshape(-1)].reshape(*indices.shape, dim)
 
 
+_SPARSE_MLA_SPLITK_2KV_SRC = """
+    uint s_idx = threadgroup_position_in_grid.x;
+    uint p_idx = threadgroup_position_in_grid.y;
+    uint tid   = thread_index_in_threadgroup;
+    uint h     = tid >> 5;
+    uint lane  = tid & 31;
+    uint H     = Q_shape[1];
+    uint W_len = W_idx_shape[1];
+    uint C_len = C_idx_shape[1];
+    uint W_rows = Win_shape[0];
+    uint C_rows = Comp_shape[0];
+    uint num_parts = (uint)Meta[0];
+    uint total_k = W_len + C_len;
+    uint total_threads = H * 32;
+
+    uint chunk = (total_k + num_parts - 1) / num_parts;
+    uint k_start = p_idx * chunk;
+    uint k_end   = min(k_start + chunk, total_k);
+
+    threadgroup float kv_sh[512];
+
+    float q_reg[16];
+    float acc[16];
+    float scale = Scale[0];
+    if (h < H) {
+        size_t q_off = ((size_t)s_idx * H + h) * 512 + lane * 16;
+        for (int i = 0; i < 16; ++i) {
+            q_reg[i] = (float)Q[q_off + i] * scale;
+            acc[i] = 0.0f;
+        }
+    }
+    float m_val = (h < H && p_idx == 0) ? Sinks[h] : -INFINITY;
+    float l_val = (h < H && p_idx == 0) ? 1.0f : 0.0f;
+
+    size_t w_base = (size_t)s_idx * W_len;
+    size_t c_base = (size_t)s_idx * C_len;
+
+    for (uint j = k_start; j < k_end; ++j) {
+        if (j < W_len) {
+            int r = W_idx[w_base + j];
+            if (r < 0 || (uint)r >= W_rows) continue;
+            size_t kv_off = (size_t)r * 512;
+            for (uint d = tid; d < 512; d += total_threads) {
+                kv_sh[d] = (float)Win[kv_off + d];
+            }
+        } else {
+            int r = C_idx[c_base + (j - W_len)];
+            if (r < 0 || (uint)r >= C_rows) continue;
+            size_t kv_off = (size_t)r * 512;
+            for (uint d = tid; d < 512; d += total_threads) {
+                kv_sh[d] = (float)Comp[kv_off + d];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (h < H) {
+            float dot = 0.0f;
+            uint base = lane * 16;
+            for (int i = 0; i < 16; ++i) {
+                dot += q_reg[i] * kv_sh[base + i];
+            }
+            float score = simd_sum(dot);
+            float m_new = fmax(m_val, score);
+            float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+            float beta = exp(score - m_new);
+            l_val = l_val * alpha + beta;
+            for (int i = 0; i < 16; ++i) {
+                acc[i] = acc[i] * alpha + beta * kv_sh[base + i];
+            }
+            m_val = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (h < H) {
+        size_t out_idx = ((size_t)s_idx * num_parts + p_idx) * H + h;
+        size_t o_off = out_idx * 512 + lane * 16;
+        for (int i = 0; i < 16; ++i) {
+            out_acc[o_off + i] = acc[i];
+        }
+        if (lane == 0) {
+            out_m[out_idx] = m_val;
+            out_l[out_idx] = l_val;
+        }
+    }
+"""
+
+_SPARSE_MLA_SPLITK_1KV_SRC = """
+    uint s_idx = threadgroup_position_in_grid.x;
+    uint p_idx = threadgroup_position_in_grid.y;
+    uint tid   = thread_index_in_threadgroup;
+    uint h     = tid >> 5;
+    uint lane  = tid & 31;
+    uint H     = Q_shape[1];
+    uint W_len = W_idx_shape[1];
+    uint W_rows = Win_shape[0];
+    uint num_parts = (uint)Meta[0];
+    uint total_threads = H * 32;
+
+    uint chunk = (W_len + num_parts - 1) / num_parts;
+    uint k_start = p_idx * chunk;
+    uint k_end   = min(k_start + chunk, W_len);
+
+    threadgroup float kv_sh[512];
+
+    float q_reg[16];
+    float acc[16];
+    float scale = Scale[0];
+    if (h < H) {
+        size_t q_off = ((size_t)s_idx * H + h) * 512 + lane * 16;
+        for (int i = 0; i < 16; ++i) {
+            q_reg[i] = (float)Q[q_off + i] * scale;
+            acc[i] = 0.0f;
+        }
+    }
+    float m_val = (h < H && p_idx == 0) ? Sinks[h] : -INFINITY;
+    float l_val = (h < H && p_idx == 0) ? 1.0f : 0.0f;
+
+    size_t w_base = (size_t)s_idx * W_len;
+
+    for (uint j = k_start; j < k_end; ++j) {
+        int r = W_idx[w_base + j];
+        if (r < 0 || (uint)r >= W_rows) continue;
+        size_t kv_off = (size_t)r * 512;
+        for (uint d = tid; d < 512; d += total_threads) {
+            kv_sh[d] = (float)Win[kv_off + d];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (h < H) {
+            float dot = 0.0f;
+            uint base = lane * 16;
+            for (int i = 0; i < 16; ++i) {
+                dot += q_reg[i] * kv_sh[base + i];
+            }
+            float score = simd_sum(dot);
+            float m_new = fmax(m_val, score);
+            float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+            float beta = exp(score - m_new);
+            l_val = l_val * alpha + beta;
+            for (int i = 0; i < 16; ++i) {
+                acc[i] = acc[i] * alpha + beta * kv_sh[base + i];
+            }
+            m_val = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (h < H) {
+        size_t out_idx = ((size_t)s_idx * num_parts + p_idx) * H + h;
+        size_t o_off = out_idx * 512 + lane * 16;
+        for (int i = 0; i < 16; ++i) {
+            out_acc[o_off + i] = acc[i];
+        }
+        if (lane == 0) {
+            out_m[out_idx] = m_val;
+            out_l[out_idx] = l_val;
+        }
+    }
+"""
+
+_SPARSE_MLA_COMBINE_SRC = """
+    uint s_idx = threadgroup_position_in_grid.x;
+    uint h     = threadgroup_position_in_grid.y;
+    uint tid   = thread_index_in_threadgroup;
+    uint H     = in_m_shape[2];
+    uint P     = in_m_shape[1];
+
+    float m_max = -INFINITY;
+    for (uint p = 0; p < P; ++p) {
+        float mp = in_m[((size_t)s_idx * P + p) * H + h];
+        m_max = fmax(m_max, mp);
+    }
+    float l_sum = 0.0f;
+    float w_p[32];
+    for (uint p = 0; p < P; ++p) {
+        size_t idx = ((size_t)s_idx * P + p) * H + h;
+        float mp = in_m[idx];
+        float lp = in_l[idx];
+        float scale_p = (mp == -INFINITY) ? 0.0f : exp(mp - m_max);
+        w_p[p] = scale_p;
+        l_sum += lp * scale_p;
+    }
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint d = tid; d < 512; d += 256) {
+        float v = 0.0f;
+        for (uint p = 0; p < P; ++p) {
+            size_t idx = ((size_t)s_idx * P + p) * H + h;
+            v += in_acc[idx * 512 + d] * w_p[p];
+        }
+        out[((size_t)s_idx * H + h) * 512 + d] = (bfloat16_t)(v * inv_l);
+    }
+"""
+
+_SPLITK_2KV_KERNEL: Any = None
+_SPLITK_1KV_KERNEL: Any = None
+_SPLITK_COMBINE_KERNEL: Any = None
+_SCALE_ARR_CACHE: dict[float, mx.array] = {}
+_META_ARR_CACHE: dict[int, mx.array] = {}
+
+
+def _get_sparse_mla_kernels() -> tuple[Any, Any, Any]:
+    global _SPLITK_2KV_KERNEL, _SPLITK_1KV_KERNEL, _SPLITK_COMBINE_KERNEL
+    if _SPLITK_2KV_KERNEL is None:
+        _SPLITK_2KV_KERNEL = mx.fast.metal_kernel(
+            name="dsv41_sparse_mla_splitk_2kv",
+            input_names=["Q", "Win", "W_idx", "Comp", "C_idx", "Sinks", "Scale", "Meta"],
+            output_names=["out_acc", "out_m", "out_l"],
+            source=_SPARSE_MLA_SPLITK_2KV_SRC,
+        )
+        _SPLITK_1KV_KERNEL = mx.fast.metal_kernel(
+            name="dsv41_sparse_mla_splitk_1kv",
+            input_names=["Q", "Win", "W_idx", "Sinks", "Scale", "Meta"],
+            output_names=["out_acc", "out_m", "out_l"],
+            source=_SPARSE_MLA_SPLITK_1KV_SRC,
+        )
+        _SPLITK_COMBINE_KERNEL = mx.fast.metal_kernel(
+            name="dsv41_sparse_mla_combine",
+            input_names=["in_acc", "in_m", "in_l"],
+            output_names=["out"],
+            source=_SPARSE_MLA_COMBINE_SRC,
+        )
+    return _SPLITK_2KV_KERNEL, _SPLITK_1KV_KERNEL, _SPLITK_COMBINE_KERNEL
+
+
+def _fast_sparse_mla(
+    q: mx.array,
+    kvs: list[mx.array],
+    indices: list[mx.array],
+    sinks: mx.array,
+    scale: float,
+) -> mx.array | None:
+    """Fused Split-K Metal Sparse MLA (K=V, D=512, BF16 direct read + FP32 softmax)."""
+    batch, length, heads, dim = q.shape
+    if (
+        batch != 1
+        or length <= 0
+        or dim != 512
+        or not (1 <= heads <= 32)
+        or q.dtype != mx.bfloat16
+        or len(kvs) not in (1, 2)
+        or any(kv.dtype != mx.bfloat16 or kv.shape[1] <= 0 for kv in kvs)
+        or any(idx.shape[-1] <= 0 for idx in indices)
+    ):
+        return None
+
+    total_k = sum(int(idx.shape[-1]) for idx in indices)
+    if length <= 8:
+        num_parts = min(16, max(1, (total_k + 31) // 32))
+    elif length <= 32:
+        num_parts = min(4, max(1, (total_k + 63) // 64))
+    elif length <= 512:
+        num_parts = 2 if total_k >= 256 else 1
+    else:
+        num_parts = 1
+
+    scale_arr = _SCALE_ARR_CACHE.get(scale)
+    if scale_arr is None:
+        scale_arr = mx.array([scale], dtype=mx.float32)
+        _SCALE_ARR_CACHE[scale] = scale_arr
+    meta_arr = _META_ARR_CACHE.get(num_parts)
+    if meta_arr is None:
+        meta_arr = mx.array([num_parts], dtype=mx.int32)
+        _META_ARR_CACHE[num_parts] = meta_arr
+
+    k2, k1, combine = _get_sparse_mla_kernels()
+    sinks_f32 = sinks.astype(mx.float32)
+    if len(kvs) == 2:
+        oa, om, ol = k2(
+            inputs=[
+                q[0],
+                kvs[0][0],
+                indices[0][0].astype(mx.int32),
+                kvs[1][0],
+                indices[1][0].astype(mx.int32),
+                sinks_f32,
+                scale_arr,
+                meta_arr,
+            ],
+            grid=(length * heads * 32, num_parts, 1),
+            threadgroup=(heads * 32, 1, 1),
+            output_shapes=[
+                (length, num_parts, heads, 512),
+                (length, num_parts, heads),
+                (length, num_parts, heads),
+            ],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+    else:
+        oa, om, ol = k1(
+            inputs=[
+                q[0],
+                kvs[0][0],
+                indices[0][0].astype(mx.int32),
+                sinks_f32,
+                scale_arr,
+                meta_arr,
+            ],
+            grid=(length * heads * 32, num_parts, 1),
+            threadgroup=(heads * 32, 1, 1),
+            output_shapes=[
+                (length, num_parts, heads, 512),
+                (length, num_parts, heads),
+                (length, num_parts, heads),
+            ],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+    out = combine(
+        inputs=[oa, om, ol],
+        grid=(length * 256, heads, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(length, heads, 512)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out[None]
+
+
 def _sparse_attention(
     q: mx.array,
     kvs: list[mx.array],
@@ -1219,6 +1536,9 @@ def _sparse_attention(
 ) -> mx.array:
     """Attend each query to the rows its indices pick from each KV array (K = V); -1 picks
     nothing. q is [B, S, H, D], each KV array [B, K, D] and its indices [B, S, k]."""
+    fast = _fast_sparse_mla(q, kvs, indices, sinks, scale)
+    if fast is not None:
+        return fast
     batch, length, heads, dim = q.shape
     rows = [_gather_rows(kv, idx) for kv, idx in zip(kvs, indices, strict=True)]
     keys = (
@@ -1237,6 +1557,11 @@ def _sparse_attention(
         sinks=sinks.astype(mx.float32),
     )
     return out.reshape(batch, length, heads, dim).astype(q.dtype)
+
+
+@mx.compile
+def _indexer_relu_wsum(scores: mx.array, w_scaled: mx.array) -> mx.array:
+    return mx.sum(mx.maximum(scores, 0.0) * w_scaled, axis=2)
 
 
 class Indexer(nn.Module):
@@ -1278,39 +1603,102 @@ class Indexer(nn.Module):
         )
         q = _apply_rope(q, rope, rope_dim=self.rope_dim, offset=start_pos)
         q = fake_quant_fp4(q, block_size=32)
-        keys = index_k.astype(mx.float32)
-        weights = self.weights_proj(x).astype(mx.float32) / math.sqrt(self.num_heads)
-        scores = mx.matmul(q.astype(mx.float32), keys[:, None].swapaxes(-1, -2))
-        scores = mx.maximum(scores, 0.0) / math.sqrt(self.head_dim)
-        scores = mx.sum(scores * weights[..., None], axis=2)
-        # A query sees the groups that end at or before it.
+        num_keys = int(index_k.shape[1])
         lens = ((start_pos + 1 + mx.arange(length)) // self.ratio)[:, None]
-        visible = mx.arange(index_k.shape[1])[None, :] < lens
+        inv_scale = 1.0 / (math.sqrt(self.num_heads) * math.sqrt(self.head_dim))
+        weights_f32 = self.weights_proj(x).astype(mx.float32) * inv_scale
+
+        # Compact-16K candidate fast path for layers 24/28/32/36 when L > 16384:
+        if (
+            not self.is_candidate_source
+            and candidates is not None
+            and candidates.dtype == mx.int32
+            and candidates.ndim == 3
+            and candidates.shape[-1] < num_keys
+        ):
+            cand_idx = candidates
+            cand_valid = (cand_idx >= 0) & (cand_idx < lens[None])
+            use_f16 = q.dtype in (mx.bfloat16, mx.float16)
+            compute_dtype = mx.float16 if use_f16 else mx.float32
+            k_cand = _gather_rows(index_k.astype(compute_dtype), cand_idx)
+            q_c = q.astype(compute_dtype)
+            w_c = weights_f32.astype(compute_dtype)[..., None]
+            sc = mx.matmul(q_c, k_cand.swapaxes(-1, -2))
+            scores = _indexer_relu_wsum(sc, w_c).astype(mx.float32)
+            scores = mx.where(cand_valid, scores, -mx.inf)
+            k = min(self.index_topk, int(cand_idx.shape[-1]))
+            rel_chosen = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+            chosen = mx.take_along_axis(cand_idx, rel_chosen, axis=-1).astype(mx.int32)
+            chosen_ok = mx.take_along_axis(cand_valid, rel_chosen, axis=-1)
+            return mx.where(chosen_ok, chosen, -1), candidates
+
+        # 2D GEMM + compiled ReLU-sum + S=64 SLC chunking
+        use_f16 = q.dtype in (mx.bfloat16, mx.float16) and num_keys >= 128
+        compute_dtype = mx.float16 if use_f16 else mx.float32
+        kt = index_k.astype(compute_dtype).swapaxes(-1, -2)
+        q_c = q.astype(compute_dtype)
+        w_c = weights_f32.astype(compute_dtype)[..., None]
+        chunk_s = 64
+        if length <= chunk_s:
+            sc = mx.matmul(
+                q_c.reshape(batch, length * self.num_heads, self.head_dim), kt
+            ).reshape(batch, length, self.num_heads, num_keys)
+            scores = _indexer_relu_wsum(sc, w_c).astype(mx.float32)
+        else:
+            parts: list[mx.array] = []
+            for i in range(0, length, chunk_s):
+                j = min(length, i + chunk_s)
+                sc = mx.matmul(
+                    q_c[:, i:j].reshape(batch, (j - i) * self.num_heads, self.head_dim),
+                    kt,
+                ).reshape(batch, j - i, self.num_heads, num_keys)
+                parts.append(_indexer_relu_wsum(sc, w_c[:, i:j]).astype(mx.float32))
+            scores = mx.concatenate(parts, axis=1)
+
+        visible = mx.arange(num_keys)[None, :] < lens
         scores = mx.where(visible[None], scores, -mx.inf)
 
         if self.is_candidate_source and self.candidate_topk_blocks > 0:
             block = self.candidate_block_size
-            pad = (-scores.shape[-1]) % block
-            padded = mx.pad(scores, [(0, 0), (0, 0), (0, pad)], constant_values=-mx.inf)
-            block_scores = padded.reshape(batch, length, -1, block).max(axis=-1)
-            # Keep the newest block: it is only partly full, so an older full block can
-            # outscore it.
-            last = mx.where(lens > 0, (lens - 1) // block, -1)
-            num_blocks = block_scores.shape[-1]
-            block_scores = mx.where(mx.arange(num_blocks) == last, mx.inf, block_scores)
-            k_blocks = min(self.candidate_topk_blocks, num_blocks)
-            chosen = mx.argpartition(-block_scores, k_blocks - 1, axis=-1)[
-                ..., :k_blocks
-            ]
-            # With fewer reachable blocks than k_blocks, the extra picks are -inf.
-            reachable = mx.take_along_axis(block_scores, chosen, axis=-1) > -mx.inf
-            candidates = mx.zeros(block_scores.shape, dtype=mx.bool_)
-            candidates = mx.put_along_axis(candidates, chosen, reachable, axis=-1)
-            candidates = mx.repeat(candidates, block, axis=-1)[..., : scores.shape[-1]]
+            num_blocks = (num_keys + block - 1) // block
+            if num_blocks <= self.candidate_topk_blocks:
+                candidates = None
+            else:
+                pad = (-num_keys) % block
+                padded = mx.pad(
+                    scores, [(0, 0), (0, 0), (0, pad)], constant_values=-mx.inf
+                )
+                block_scores = padded.reshape(batch, length, -1, block).max(axis=-1)
+                last = mx.where(lens > 0, (lens - 1) // block, -1)
+                block_scores = mx.where(
+                    mx.arange(num_blocks) == last, mx.inf, block_scores
+                )
+                k_blocks = min(self.candidate_topk_blocks, num_blocks)
+                chosen_blocks = mx.argpartition(-block_scores, k_blocks - 1, axis=-1)[
+                    ..., :k_blocks
+                ]
+                reachable = (
+                    mx.take_along_axis(block_scores, chosen_blocks, axis=-1) > -mx.inf
+                )
+                if length <= 8:
+                    offsets = mx.arange(block, dtype=mx.int32)
+                    cand_idx = (
+                        chosen_blocks.astype(mx.int32)[..., :, None] * block + offsets
+                    ).reshape(batch, length, k_blocks * block)
+                    reach_exp = mx.repeat(reachable, block, axis=-1)
+                    candidates = mx.where(
+                        reach_exp & (cand_idx < num_keys), cand_idx, -1
+                    ).astype(mx.int32)
+                else:
+                    cand_mask = mx.zeros(block_scores.shape, dtype=mx.bool_)
+                    cand_mask = mx.put_along_axis(
+                        cand_mask, chosen_blocks, reachable, axis=-1
+                    )
+                    candidates = mx.repeat(cand_mask, block, axis=-1)[..., :num_keys]
         elif candidates is not None:
             scores = mx.where(candidates, scores, -mx.inf)
 
-        k = min(self.index_topk, index_k.shape[1])
+        k = min(self.index_topk, num_keys)
         chosen = mx.argpartition(-scores, k - 1, axis=-1)[..., :k].astype(mx.int32)
         return mx.where(chosen < lens[None], chosen, -1), candidates
 
@@ -1622,6 +2010,7 @@ class MoE(nn.Module):
         self.shared_experts = SharedMLP(args)
         self.dim = args.hidden_size
         self.sharding_group: mx.distributed.Group | None = None
+        self._ane_shared: Any = None
 
     def __call__(self, x: mx.array) -> mx.array:
         if self.sharding_group is not None:
@@ -1630,7 +2019,20 @@ class MoE(nn.Module):
         flat = x.reshape(-1, self.dim)
         indices, weights = self.gate.route(flat)
         routed = self.experts(flat, indices, weights)
-        out = (routed + self.shared_experts(flat).astype(mx.float32)).astype(x.dtype)
+        shared_out: mx.array | None = None
+        if flat.shape[0] == 512 and x.dtype == mx.bfloat16:
+            if self._ane_shared is None:
+                from .ane_offload import ANESharedMLP
+
+                self._ane_shared = ANESharedMLP(self.shared_experts, seq_len=512)
+            if self._ane_shared.maybe_prepare():
+                x_f16_t = flat.T.astype(mx.float16)
+                mx.eval(x_f16_t)
+                mx.async_eval(routed)
+                shared_out = self._ane_shared.execute_from_f16_t(x_f16_t, mx.float32)
+        if shared_out is None:
+            shared_out = self.shared_experts(flat).astype(mx.float32)
+        out = (routed + shared_out).astype(x.dtype)
         if self.sharding_group is not None:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
         return mx.reshape(out, shape)
