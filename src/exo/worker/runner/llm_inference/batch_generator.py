@@ -13,7 +13,7 @@ from exo.shared.constants import EXO_MAX_CONCURRENT_REQUESTS
 from exo.shared.request_errors import user_facing_detail
 from exo.shared.types.chunks import ErrorChunk, GenerationChunk, PrefillProgressChunk
 from exo.shared.types.common import ModelId
-from exo.shared.types.events import ChunkGenerated, RunnerEvent
+from exo.shared.types.events import ChunkGenerated, RunnerEvent, RunnerHeartbeat, RunnerHeartbeat
 from exo.shared.types.tasks import (
     CANCEL_ALL_TASKS,
     GenerationTask,
@@ -128,6 +128,8 @@ class SequentialGenerator(Engine):
     _maybe_cancel: list[TextGeneration] = field(default_factory=list, init=False)
     _all_tasks: dict[TaskId, TextGeneration] = field(default_factory=dict, init=False)
     _queue: deque[TextGeneration] = field(default_factory=deque, init=False)
+    _last_heartbeat: float = field(default=0.0, init=False)
+    _last_heartbeat: float = field(default=0.0, init=False)
     _active: (
         tuple[
             TextGeneration,
@@ -211,6 +213,16 @@ class SequentialGenerator(Engine):
             # drain potentially many responses every time
             while (parsed := next(output_generator, None)) is not None:
                 output.append((task.task_id, parsed))
+            if self.device_rank == 0 and not output:
+                now = time.monotonic()
+                if now - self._last_heartbeat >= 5.0:
+                    self._last_heartbeat = now
+                    self.event_sender.send(RunnerHeartbeat())
+            if self.device_rank == 0 and not output:
+                now = time.monotonic()
+                if now - self._last_heartbeat >= 5.0:
+                    self._last_heartbeat = now
+                    self.event_sender.send(RunnerHeartbeat())
 
         except (StopIteration, PrefillCancelled):
             output.append((task.task_id, FinishedResponse()))

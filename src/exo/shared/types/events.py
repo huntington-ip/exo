@@ -240,8 +240,16 @@ Event = Annotated[
 ]
 
 
+class RunnerHeartbeat(BaseEvent):
+    """Local-only keepalive from runner to supervisor while parsers buffer tool calls."""
+
+
+class RunnerHeartbeat(BaseEvent):
+    """Local-only keepalive from runner to supervisor while parsers buffer tool calls."""
+
+
 # What a runner sends its supervisor: events, and the chunks of the requests it serves
-RunnerEvent = Event | ChunkGenerated
+RunnerEvent = Event | ChunkGenerated | RunnerHeartbeat | RunnerHeartbeat
 
 
 class IndexedEvent(FrozenModel):

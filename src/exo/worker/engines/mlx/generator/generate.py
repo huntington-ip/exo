@@ -666,7 +666,12 @@ def mlx_generate(
         want_logprobs = bool(task.logprobs)
         top_logprobs_k = task.top_logprobs or DEFAULT_TOP_LOGPROBS
         eos_set = set() if is_bench else set(eos_ids_from_tokenizer(tokenizer))
-        max_tokens = task.max_output_tokens or MAX_TOKENS
+        default_max_tokens = (
+            max(1, context_length - len(all_prompt_tokens))
+            if context_length > 0
+            else MAX_TOKENS
+        )
+        max_tokens = task.max_output_tokens or default_max_tokens
 
         def _on_dspark_prefill_complete(
             p_tps: float, _p_toks: int, raw_snaps: list[object]
@@ -916,7 +921,12 @@ def mlx_generate(
     # stream_generate starts from the last token
     last_token = prompt_tokens[-2:]
 
-    max_tokens = task.max_output_tokens or MAX_TOKENS
+    default_max_tokens = (
+        max(1, context_length - len(all_prompt_tokens))
+        if context_length > 0
+        else MAX_TOKENS
+    )
+    max_tokens = task.max_output_tokens or default_max_tokens
     accumulated_text = ""
     generated_text_parts: list[str] = []
     generation_start_time = time.perf_counter()

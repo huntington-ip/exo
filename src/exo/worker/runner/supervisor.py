@@ -24,6 +24,7 @@ from exo.shared.types.events import (
     ChunkGenerated,
     Event,
     RunnerEvent,
+    RunnerHeartbeat,
     RunnerStatusUpdated,
     TaskAcknowledged,
     TaskStatusUpdated,
@@ -81,7 +82,7 @@ DECODE_TIMEOUT_SECONDS = 5
 RUNNER_WATCH_INTERVAL = 5.0
 # A generating runner reports a token every step and progress every prefill chunk, so this
 # long without a word means it is stuck (its instance's runners can wait on each other forever)
-RUNNER_STALL_TIMEOUT = 90.0
+RUNNER_STALL_TIMEOUT = 600.0
 # How long a runner may take to be gone once it is on its way out, before it is reported as a
 # process that can't be stopped. Stopping gives the runner RUNNER_SHUTDOWN_GRACE (3 s) to take up
 # its Shutdown, then AsyncProcess waits 3 s for it to exit, sends SIGTERM and waits 5 s, sends 9
@@ -621,6 +622,8 @@ class RunnerSupervisor:
             with self._ev_recv as events:
                 async for event in events:
                     self._last_heard = anyio.current_time()
+                    if isinstance(event, RunnerHeartbeat):
+                        continue
                     if isinstance(event, RunnerTerminationError):
                         # try to get exception if possible
                         await self._check_runner(event)

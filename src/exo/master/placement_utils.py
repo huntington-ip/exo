@@ -366,11 +366,11 @@ def find_ip_prioritised(
             "unknown": 4,
         }
 
-    # RDMA prefers wired ethernet or direct thunderbolt over wifi (AP client isolation)
+    # RDMA prefers direct thunderbolt over ethernet/wifi (avoids AP client isolation)
     else:
         priority = {
-            "ethernet": 0,
-            "thunderbolt": 1,
+            "thunderbolt": 0,
+            "ethernet": 1,
             "maybe_ethernet": 2,
             "wifi": 3,
             "unknown": 4,
