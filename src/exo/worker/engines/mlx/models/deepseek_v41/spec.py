@@ -14,7 +14,7 @@ SPEC = FamilySpec(
         # 6, 8, 9, 12, ... nodes all divide cleanly with exact FP4/FP8 block alignment.
         tensor_parallel_divides=(72,),
     ),
-    # Sharded GPU Engram + 512-token chunked prefill keeps all collectives on the
-    # generation stream without cross-stream host stalls, so MLX fast synch is safe.
-    fast_synch=True,
+    # MLX_METAL_FAST_SYNCH=1 uses a spin-wait Metal FastFence that can non-deterministically
+    # deadlock in mlx::core::Fence::wait during RDMA collectives on multi-Mac clusters.
+    fast_synch=False,
 )
