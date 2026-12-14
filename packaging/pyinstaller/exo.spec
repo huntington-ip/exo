@@ -60,6 +60,7 @@ HIDDEN_IMPORTS = sorted(
         + _safe_collect("mlx_vlm")
         + _safe_collect("transformers")
         + _safe_collect("aneforge")
+        + ["encodings.idna"]
     )
 )
 
