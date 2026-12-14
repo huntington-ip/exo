@@ -2220,6 +2220,7 @@ class TextModel(nn.Module):
         self._stage: PipelineStage | None = None
         # Set by Model.shard for tensor parallelism.
         self.tensor_group: mx.distributed.Group | None = None
+        self._has_sharded_engram: bool = False
 
     @property
     def pipeline_layers(self) -> list[DecoderLayer]:
@@ -2365,6 +2366,7 @@ class TextModel(nn.Module):
 
         if (
             self.tensor_group is not None
+            and not self._has_sharded_engram
             and self.args.engram_tables == "host"
             and (
                 length > 16
@@ -2372,9 +2374,10 @@ class TextModel(nn.Module):
                 or os.environ.get("EXO_ENGRAM_BARRIER_ALWAYS", "0") == "1"
             )
         ):
-            # Synchronize host engram reads on prefill / cold steps so no rank sits in an
-            # all-reduce while another waits on cold disk pages; skip redundant CPU barrier
-            # on warm single-token decode steps.
+            # Only for disk-backed host engrams (never when 6-way GPU-sharded).
+            # Always drain queued GPU collectives on the active stream BEFORE any
+            # scalar sync so a 4-byte CPU all_sum can never race an in-flight GPU all_sum.
+            mx.eval(streams)
             mx.eval(
                 mx.distributed.all_sum(
                     mx.array(1.0),
@@ -2851,6 +2854,7 @@ class Model(nn.Module):
                     table = HostEngramTable.open(model_path, w_key, s_key)
             engram.attach(hasher, table)
         if use_sharded_ram and group is not None:
+            self.model._has_sharded_engram = True
             elapsed = time.perf_counter() - t0
             gb = sum(
                 sum(c.nbytes for c in (e.embed._shard_weights or []))  # pyright: ignore[reportPrivateUsage]

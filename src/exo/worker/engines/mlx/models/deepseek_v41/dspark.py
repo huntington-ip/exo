@@ -831,9 +831,12 @@ def dspark_decode_stream(
         processed = 0
         while processed < head_len:
             chunk = min(prefill_step_size, head_len - processed)
-            # Skip lm_head + full-vocab all_gather on discarded prefix chunks.
-            model.model(prompt_tokens[processed : processed + chunk][None], cache=caches)
-            mx.eval([c.state for c in caches])
+            # Skip lm_head + full-vocab all_gather on discarded prefix chunks,
+            # while still evaluating prefix_out so all 40 layers' collectives stay lockstep across ranks.
+            prefix_out = model.model(
+                prompt_tokens[processed : processed + chunk][None], cache=caches
+            )
+            mx.eval(prefix_out, [c.state for c in caches])
             _sync_stream()
             processed += chunk
             if snapshot_fn is not None:
