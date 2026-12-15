@@ -24,7 +24,7 @@ mkdir -p "$BUILD_OUT/jaccl" "$BUILD_OUT/megakernel"
 # 1. Build & install JACCL-Fast RDMA backend
 bash "$JACCL_SRC/build.sh" "$BUILD_OUT/jaccl"
 
-MLX_LIB="$("$PYTHON_BIN" -c 'import mlx, pathlib; print(pathlib.Path(mlx.__file__).resolve().parent / "lib")')"
+MLX_LIB="$("$PYTHON_BIN" -c 'import mlx, mlx.core, pathlib; root = pathlib.Path(mlx.core.__file__).resolve().parent if getattr(mlx.core, "__file__", None) else pathlib.Path(list(mlx.__path__)[0]).resolve(); print(root / "lib")')"
 DST="$MLX_LIB/libjaccl.dylib"
 cp "$BUILD_OUT/jaccl/libjaccl.dylib" "$DST.new"
 codesign --force --sign - "$DST.new"
