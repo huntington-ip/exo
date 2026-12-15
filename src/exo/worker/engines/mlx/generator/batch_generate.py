@@ -1,4 +1,5 @@
 import contextlib
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -114,6 +115,36 @@ class ExoBatchGenerator:
         self._step_count = 0
         # Cancelled sequences left to finish at their next step
         self._finishing: set[int] = set()
+        self._native_v41_engine = None
+        if (
+            os.environ.get("EXO_NATIVE_MEGAKERNEL", "0") == "1"
+            and model_type_of(self.model) == "deepseek_v41"
+        ):
+            try:
+                from exo.worker.engines.mlx.models.deepseek_v41.native_engine import (
+                    DSV41NativeBatchEngine,
+                    DSV41_SYNC_OVERLAP_DUAL_SLICE,
+                    is_native_megakernel_available,
+                )
+
+                model_dir = os.environ.get("EXO_MODEL_DIR", "")
+                if is_native_megakernel_available() and model_dir:
+                    rank = self.group.rank() if self.group is not None else 0
+                    world = self.group.size() if self.group is not None else 1
+                    self._native_v41_engine = DSV41NativeBatchEngine(
+                        model_dir=model_dir,
+                        rank=rank,
+                        world_size=world,
+                        max_batch_slots=int(os.environ.get("EXO_MAX_BATCH_SLOTS", "4")),
+                        sync_mode=DSV41_SYNC_OVERLAP_DUAL_SLICE,
+                    )
+                    logger.info(
+                        f"ExoBatchGenerator attached native Metal megakernel "
+                        f"({self._native_v41_engine.backend_name}, rank={rank}/{world})"
+                    )
+            except Exception as exc:
+                logger.warning(f"Native Metal megakernel init skipped (using MLX): {exc}")
+                self._native_v41_engine = None
 
     @property
     def has_work(self) -> bool:

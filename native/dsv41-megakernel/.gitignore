@@ -1,0 +1,9 @@
+build/
+*.metallib
+*.air
+*.dylib
+*.so
+*.o
+dsv41_server
+dsv41_bench_ceiling
+test_megakernel_suite

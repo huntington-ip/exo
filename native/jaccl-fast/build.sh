@@ -2,7 +2,14 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT_DIR="${1:-/tmp/jaccl_fast_build}"
+OUT_ARG="${1:-/tmp/jaccl_fast_build}"
+if [[ "$OUT_ARG" == *.dylib ]]; then
+  OUT_DIR="$(dirname "$OUT_ARG")"
+  OUT_FILE="$OUT_ARG"
+else
+  OUT_DIR="$OUT_ARG"
+  OUT_FILE="$OUT_DIR/libjaccl.dylib"
+fi
 mkdir -p "$OUT_DIR"
 
 echo "[jaccl-fast] Building libjaccl.dylib for Apple Silicon M3 Ultra (C++20 + NEON + ThinLTO)..."
@@ -32,9 +39,9 @@ xcrun clang++ \
   -dynamiclib \
   -Wl,-install_name,@rpath/libjaccl.dylib \
   "${SOURCES[@]}" \
-  -o "$OUT_DIR/libjaccl.dylib"
+  -o "$OUT_FILE"
 
-codesign --force --sign - "$OUT_DIR/libjaccl.dylib"
+codesign --force --sign - "$OUT_FILE"
 
-echo "[jaccl-fast] Built & signed: $OUT_DIR/libjaccl.dylib"
-ls -lh "$OUT_DIR/libjaccl.dylib"
+echo "[jaccl-fast] Built & signed: $OUT_FILE"
+ls -lh "$OUT_FILE"

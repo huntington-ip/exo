@@ -44,6 +44,10 @@ from exo.worker.engines.mlx.models.deepseek_v41.model import (
     _slice_linear_rows,
     fake_quant_fp8,
 )
+from exo.worker.engines.mlx.models.deepseek_v41.native_engine import (
+    AdaptiveDsparkController,
+    prompt_lookup_draft,
+)
 from exo.worker.runner.bootstrap import logger
 
 _MTP_EXPERT_KEY = re.compile(
@@ -977,10 +981,25 @@ def dspark_decode_stream(
                 dc.offset = base_off
 
         bonus = first_token
+        enable_pld = os.environ.get("EXO_DSPARK_PLD", "1") != "0"
+        adaptive_ctrl = AdaptiveDsparkController(
+            enabled=os.environ.get("EXO_DSPARK_ADAPTIVE", "1") != "0"
+        )
 
         while emitted < max_tokens:
             remaining = max_tokens - emitted
-            bs = drafter.choose_block_size(remaining + 1)
+            round_t0 = time.perf_counter()
+            pld_draft: list[int] = []
+            if enable_pld and remaining > 2:
+                pld_draft, _ = prompt_lookup_draft(
+                    history, max_draft=min(drafter.block_size - 1, remaining - 1)
+                )
+            if pld_draft:
+                bs = 1 + len(pld_draft)
+            elif not adaptive_ctrl.should_draft():
+                bs = 1
+            else:
+                bs = drafter.choose_block_size(remaining + 1)
             round_seed = (base_seed + (rounds + 1) * 1000003) & 0xFFFFFFFF
 
             if bs <= 1:
@@ -1033,19 +1052,26 @@ def dspark_decode_stream(
                     )
                 history.append(tok)
                 emitted += 1
+                adaptive_ctrl.record_serial_step((time.perf_counter() - round_t0) * 1000.0)
                 gen_tps = emitted / max(time.perf_counter() - t_gen, 1e-6)
                 yield (tok, prefill_tps, total_prompt, gen_tps, emitted, lp_out)
-                return
+                if tok in eos_token_ids or emitted >= max_tokens:
+                    return
+                bonus = tok
+                continue
 
-            draft_tokens = drafter.draft_block(
-                model,
-                bonus,
-                hidden,
-                draft_cache,
-                bs,
-                sampler,
-                greedy=True,
-            )
+            if pld_draft:
+                draft_tokens = mx.array([pld_draft], dtype=mx.int32)
+            else:
+                draft_tokens = drafter.draft_block(
+                    model,
+                    bonus,
+                    hidden,
+                    draft_cache,
+                    bs,
+                    sampler,
+                    greedy=True,
+                )
             verify_input = mx.concatenate(
                 [mx.array([[bonus]], dtype=mx.int32), draft_tokens], axis=1
             )
@@ -1186,6 +1212,10 @@ def dspark_decode_stream(
                         new_lps.append(t_lp)
 
             drafter.record_round(accepted, draft_count)
+            if not pld_draft:
+                adaptive_ctrl.record_draft_round(
+                    draft_count, accepted, (time.perf_counter() - round_t0) * 1000.0
+                )
             total_accepted += accepted
             total_drafted += draft_count
             rounds += 1
