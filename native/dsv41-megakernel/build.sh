@@ -39,19 +39,24 @@ OS="$(uname -s)"
 if [[ "$OS" == "Darwin" ]]; then
   echo "[dsv41-megakernel] Building macOS arm64 Metal 3.2/4.0 megakernel + pure C++20 server..."
 
-  # 1. Compile MSL shader library (prefer Metal 4.0 if Xcode 26+, fallback to Metal 3.2)
-  METAL_STD="-std=metal3.2"
-  if xcrun -sdk macosx metal -std=metal4.0 -x metal /dev/null -c -o /dev/null 2>/dev/null; then
-    METAL_STD="-std=metal4.0"
+  # 1. Compile MSL shader library if MetalToolchain is installed; otherwise runtime compiles .metal via Metal framework JIT!
+  cp "$SCRIPT_DIR/shaders/dsv41_megakernel.metal" "$OUT_DIR/dsv41_megakernel.metal"
+  if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    METAL_STD="-std=metal3.2"
+    if xcrun -sdk macosx metal -std=metal4.0 -x metal /dev/null -c -o /dev/null 2>/dev/null; then
+      METAL_STD="-std=metal4.0"
+    fi
+    echo "[dsv41-megakernel] Compiling dsv41_megakernel.metal ($METAL_STD)..."
+    xcrun -sdk macosx metal $METAL_STD -O3 -ffast-math \
+      -c "$SCRIPT_DIR/shaders/dsv41_megakernel.metal" \
+      -o "$OUT_DIR/dsv41_megakernel.air"
+    xcrun -sdk macosx metallib \
+      "$OUT_DIR/dsv41_megakernel.air" \
+      -o "$OUT_DIR/dsv41_megakernel.metallib"
+    rm -f "$OUT_DIR/dsv41_megakernel.air"
+  else
+    echo "[dsv41-megakernel] MetalToolchain not installed; skipping offline .metallib (Metal runtime JIT compiles dsv41_megakernel.metal directly)."
   fi
-  echo "[dsv41-megakernel] Compiling dsv41_megakernel.metal ($METAL_STD)..."
-  xcrun -sdk macosx metal $METAL_STD -O3 -ffast-math \
-    -c "$SCRIPT_DIR/shaders/dsv41_megakernel.metal" \
-    -o "$OUT_DIR/dsv41_megakernel.air"
-  xcrun -sdk macosx metallib \
-    "$OUT_DIR/dsv41_megakernel.air" \
-    -o "$OUT_DIR/dsv41_megakernel.metallib"
-  rm -f "$OUT_DIR/dsv41_megakernel.air"
 
   # Optional: compile & link battle-tested JACCL-Fast TB5 RDMA UC + NEON directly into libdsv41_megakernel!
   JACCL_FLAGS=()

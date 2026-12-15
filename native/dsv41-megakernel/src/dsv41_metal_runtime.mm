@@ -930,6 +930,9 @@ dsv41_engine_t* dsv41_engine_create(
       }
       MTLCompileOptions* copts = [[MTLCompileOptions alloc] init];
       copts.fastMathEnabled = YES;
+      if (@available(macOS 15.0, *)) {
+        copts.languageVersion = MTLLanguageVersion3_2;
+      }
       eng->library = [eng->device newLibraryWithSource:src options:copts error:&ns_err];
     }
     if (!eng->library) {
