@@ -8,6 +8,8 @@
 #include "dsv41_quant.hpp"
 #include "dsv41_rdma.hpp"
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -826,15 +828,34 @@ MetalStepOutput run_metal_forward_batched(
     [cb waitUntilCompleted];
   }
 
-  // Exact 16-byte LocalLogitSummary -> 12-byte TB5 RDMA global argmax across TP=6 vocab shards!
+  // Exact 16-byte LocalLogitSummary -> single batched TB5 RDMA all_gather across TP=6 vocab shards!
   const auto* summaries = static_cast<const LocalLogitSummaryHost*>([eng->acts.lm_summary contents]);
-  for (uint32_t row = 0; row < S; ++row) {
-    if (plan.world_size > 1) {
-      dsv41::rdma::VocabShardMax loc{summaries[row].best_logit, summaries[row].best_token, summaries[row].local_lse};
-      dsv41::rdma::VocabShardMax glob = eng->transport->all_gather_argmax(loc);
-      out.argmax_tokens[row] = glob.token_id;
-      out.logprobs[row] = glob.max_val - glob.lse;
-    } else {
+  if (plan.world_size > 1 && eng->transport) {
+    const size_t row_bytes = size_t(S) * sizeof(LocalLogitSummaryHost);
+    std::vector<LocalLogitSummaryHost> gathered(size_t(plan.world_size) * S);
+    eng->transport->all_gather(summaries, gathered.data(), row_bytes);
+    for (uint32_t row = 0; row < S; ++row) {
+      float best_val = -INFINITY;
+      int32_t best_tok = 0;
+      float max_lse = -INFINITY;
+      for (uint32_t r = 0; r < plan.world_size; ++r) {
+        const auto& s = gathered[size_t(r) * S + row];
+        if (s.best_logit > best_val) {
+          best_val = s.best_logit;
+          best_tok = s.best_token;
+        }
+        if (s.local_lse > max_lse) max_lse = s.local_lse;
+      }
+      float sum_exp = 0.0f;
+      for (uint32_t r = 0; r < plan.world_size; ++r) {
+        sum_exp += std::exp(gathered[size_t(r) * S + row].local_lse - max_lse);
+      }
+      const float global_lse = max_lse + std::log(std::max(sum_exp, 1e-30f));
+      out.argmax_tokens[row] = best_tok;
+      out.logprobs[row] = best_val - global_lse;
+    }
+  } else {
+    for (uint32_t row = 0; row < S; ++row) {
       out.argmax_tokens[row] = summaries[row].best_token;
       out.logprobs[row] = summaries[row].best_logit - summaries[row].local_lse;
     }
@@ -922,18 +943,44 @@ dsv41_engine_t* dsv41_engine_create(
       eng->library = [eng->device newLibraryWithURL:url error:&ns_err];
     }
     if (!eng->library) {
-      NSString* src_path = [NSString stringWithUTF8String:DSV41_DEFAULT_SHADER_PATH];
-      NSString* src = [NSString stringWithContentsOfFile:src_path encoding:NSUTF8StringEncoding error:&ns_err];
-      if (!src) {
+      NSString* src = nil;
+      // 1. Check alongside libdsv41_megakernel.dylib (works inside bundled EXO.app / native_lib/)
+      Dl_info dl_info{};
+      if (dladdr(reinterpret_cast<const void*>(&dsv41_abi_version), &dl_info) && dl_info.dli_fname) {
+        NSString* lib_dir = [[NSString stringWithUTF8String:dl_info.dli_fname] stringByDeletingLastPathComponent];
+        NSString* side_metallib = [lib_dir stringByAppendingPathComponent:@"dsv41_megakernel.metallib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:side_metallib]) {
+          eng->library = [eng->device newLibraryWithURL:[NSURL fileURLWithPath:side_metallib] error:&ns_err];
+        }
+        if (!eng->library) {
+          NSString* side_metal = [lib_dir stringByAppendingPathComponent:@"dsv41_megakernel.metal"];
+          if ([[NSFileManager defaultManager] fileExistsAtPath:side_metal]) {
+            src = [NSString stringWithContentsOfFile:side_metal encoding:NSUTF8StringEncoding error:&ns_err];
+          }
+        }
+      }
+      // 2. Fall back to compile-time source path
+      if (!eng->library && !src) {
+        NSString* src_path = [NSString stringWithUTF8String:DSV41_DEFAULT_SHADER_PATH];
+        src = [NSString stringWithContentsOfFile:src_path encoding:NSUTF8StringEncoding error:&ns_err];
+      }
+      if (!eng->library && !src) {
         write_err(err_buf, err_cap, "Unable to locate metallib or shader source at " DSV41_DEFAULT_SHADER_PATH);
         return nullptr;
       }
-      MTLCompileOptions* copts = [[MTLCompileOptions alloc] init];
-      copts.fastMathEnabled = YES;
-      if (@available(macOS 15.0, *)) {
-        copts.languageVersion = MTLLanguageVersion3_2;
+      if (!eng->library && src) {
+        MTLCompileOptions* copts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 15.0, *)) {
+          copts.mathMode = MTLMathModeFast;
+          copts.languageVersion = MTLLanguageVersion3_2;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+          copts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
+        eng->library = [eng->device newLibraryWithSource:src options:copts error:&ns_err];
       }
-      eng->library = [eng->device newLibraryWithSource:src options:copts error:&ns_err];
     }
     if (!eng->library) {
       write_err(err_buf, err_cap, ns_err ? [[ns_err localizedDescription] UTF8String] : "Metal library compile failed");

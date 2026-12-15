@@ -279,6 +279,9 @@ def load_mlx_items(
             f"Time taken to shard and load model: {(end_time - start_time):.2f}s"
         )
 
+    import gc
+
+    gc.collect()
     mx.clear_cache()
 
     vision_config = bound_instance.bound_shard.model_card.vision
@@ -828,12 +831,13 @@ def mlx_force_oom(size: int = 200000) -> None:
 
 
 def set_wired_limit_for_model(model_size: Memory):
-    """
-    A context manager to temporarily change the wired limit.
+    """Configure Metal wired memory and cap the MLX Metal buffer recycler cache.
 
-    Note, the wired limit should not be changed during an async eval.  If an
-    async eval could be running pass in the streams to synchronize with prior
-    to exiting the context manager.
+    MLX defaults ``set_cache_limit`` to the full recommended working set (~384 GiB on a
+    512 GiB Mac Studio). Without an explicit cap, variable-length decode buffers accumulate
+    indefinitely in the allocator cache until RAM reaches ~73-75% (and stays wired across
+    requests). Capping ``set_cache_limit`` (default 8 GiB, configurable via
+    ``EXO_MLX_CACHE_LIMIT_GB``) keeps steady-state RAM flat with zero decode slowdown.
     """
     if not mx.metal.is_available():
         return
@@ -848,8 +852,42 @@ def set_wired_limit_for_model(model_size: Memory):
             "MB. This can be slow. See the documentation for possible work-arounds: "
             "https://github.com/ml-explore/mlx-lm/tree/main#large-models"
         )
-    mx.set_wired_limit(max_rec_size.in_bytes)
-    logger.info(f"Wired limit set to {max_rec_size}.")
+
+    # Cap wired limit cleanly above model weights + KV headroom rather than pinning 100% of max_rec.
+    headroom_bytes = 48 * 1024 * 1024 * 1024
+    min_wired = int(max_rec_size.in_bytes * 0.65)
+    target_wired = min(
+        max_rec_size.in_bytes, max(model_size.in_bytes + headroom_bytes, min_wired)
+    )
+    wired_override = os.environ.get("EXO_MLX_WIRED_LIMIT_GB")
+    if wired_override is not None:
+        target_wired = min(
+            max_rec_size.in_bytes,
+            int(float(wired_override) * 1024 * 1024 * 1024),
+        )
+    mx.set_wired_limit(target_wired)
+
+    cache_limit_gb = float(os.environ.get("EXO_MLX_CACHE_LIMIT_GB", "8"))
+    cache_limit_bytes = min(
+        int(cache_limit_gb * 1024 * 1024 * 1024),
+        max(512 * 1024 * 1024, max_rec_size.in_bytes // 10),
+    )
+    mx.set_cache_limit(cache_limit_bytes)
+    logger.info(
+        f"Metal limits set: wired={Memory.from_bytes(target_wired)}, "
+        f"cache={Memory.from_bytes(cache_limit_bytes)} (max_rec={max_rec_size})."
+    )
+
+
+def reset_wired_limit() -> None:
+    """Release pinned Metal wired pages and flush cached buffers on model unload."""
+    if not mx.metal.is_available():
+        return
+    try:
+        mx.clear_cache()
+        mx.set_wired_limit(0)
+    except Exception:
+        pass
 
 
 def mlx_cleanup(
@@ -857,11 +895,17 @@ def mlx_cleanup(
     tokenizer: TokenizerWrapper | None,
     group: mx.distributed.Group | None,
 ) -> None:
+    if model is not None and hasattr(model, "close"):
+        try:
+            model.close()  # type: ignore[operator]
+        except Exception:
+            pass
     del model, tokenizer, group
-    mx.clear_cache()
     import gc
 
     gc.collect()
+    mx.clear_cache()
+    reset_wired_limit()
 
 
 def mx_any(bool_: bool, group: mx.distributed.Group | None) -> bool:

@@ -6,7 +6,11 @@ from .fp8_fast import (
     clamped_swiglu_fast,
     fake_quant_fp8_fast,
     hc_collapse_fast,
+    hc_collapse_rmsnorm_fast,
     hc_expand_fast,
+    mhc_mixes_sinkhorn_fast,
+    moe_weighted_sum_add_shared_fast,
+    router_bf16_topk_fast,
 )
 
 __all__ = [
@@ -15,5 +19,9 @@ __all__ = [
     "clamped_swiglu_fast",
     "fake_quant_fp8_fast",
     "hc_collapse_fast",
+    "hc_collapse_rmsnorm_fast",
     "hc_expand_fast",
+    "mhc_mixes_sinkhorn_fast",
+    "moe_weighted_sum_add_shared_fast",
+    "router_bf16_topk_fast",
 ]

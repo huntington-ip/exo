@@ -70,6 +70,9 @@ DATAS: list[tuple[str, str]] = [
     (str(MLX_LIB_DIR), "mlx/lib"),
     (str(EXO_SHARED_MODELS_DIR), "exo/shared/models"),
 ]
+_DSV41_NATIVE_LIB = SOURCE_ROOT / "exo" / "worker" / "engines" / "mlx" / "models" / "deepseek_v41" / "native_lib"
+if _DSV41_NATIVE_LIB.is_dir():
+    DATAS.append((str(_DSV41_NATIVE_LIB), "exo/worker/engines/mlx/models/deepseek_v41/native_lib"))
 if importlib.util.find_spec("aneforge") is not None:
     _ANEFORGE_DIR = _module_directory("aneforge")
     DATAS.append((str(_ANEFORGE_DIR / "_lib"), "aneforge/_lib"))

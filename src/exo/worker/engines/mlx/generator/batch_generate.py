@@ -509,6 +509,8 @@ class ExoBatchGenerator:
 
             if is_done:
                 del self._active_tasks[response.uid]
+                if not self._active_tasks:
+                    mx.clear_cache()
             elif (
                 max_stop_len > 0
                 and len(state.potential_stop_sequence_text) > max_stop_len
@@ -524,6 +526,8 @@ class ExoBatchGenerator:
             logger.debug(
                 f"step overhead: {_overhead * 1000:.2f}ms (next={_next_elapsed * 1000:.2f}ms total={_step_elapsed * 1000:.2f}ms)"
             )
+            if mx.get_cache_memory() > 4 * 1024 * 1024 * 1024:
+                mx.clear_cache()
 
         return results
 

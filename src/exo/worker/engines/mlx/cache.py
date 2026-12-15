@@ -51,10 +51,11 @@ _MEMORY_THRESHOLD = float(
 # KV and state cache: about 150 MB for a 27B hybrid model), and memory pressure only starts
 # evicting at 70-85% of RAM: a node that had cached ~300 entries in half an hour generated at
 # a third of its starting speed.
-_MAX_ENTRIES = int(os.environ.get("EXO_PREFIX_CACHE_MAX_ENTRIES", "64"))
+_MAX_ENTRIES = int(os.environ.get("EXO_PREFIX_CACHE_MAX_ENTRIES", "32"))
 _MAX_BYTES = int(
     os.environ.get(
-        "EXO_PREFIX_CACHE_MAX_BYTES", str(psutil.virtual_memory().total // 10)
+        "EXO_PREFIX_CACHE_MAX_BYTES",
+        str(min(psutil.virtual_memory().total // 12, 32 * 1024 * 1024 * 1024)),
     )
 )
 
@@ -197,7 +198,7 @@ class KVPrefixCache:
         self._group = group
 
     def clear(self):
-        """Clear all cached prompts and caches."""
+        """Clear all cached prompts and caches and release Metal buffers."""
         self.prompts.clear()
         self.caches.clear()
         self._snapshots.clear()
@@ -205,6 +206,8 @@ class KVPrefixCache:
         self._last_used.clear()
         self._entry_bytes.clear()
         self.prefill_tps.clear()
+        gc.collect()
+        mx.clear_cache()
 
     def add_kv_cache(
         self,
@@ -253,6 +256,7 @@ class KVPrefixCache:
         self._access_counter += 1
         self._last_used[index] = self._access_counter
         self._entry_bytes[index] = _entry_nbytes(cache, self._snapshots[index])
+        self._evict_if_needed(0)
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
 
     def _get_snapshot(
@@ -553,8 +557,14 @@ def get_available_memory() -> Memory:
 
 def get_memory_used_percentage() -> float:
     mem = psutil.virtual_memory()
-    # percent is 0-100
-    return float(mem.percent / 100)
+    os_frac = float(mem.percent / 100.0)
+    if mem.total > 0:
+        try:
+            mlx_bytes = mx.get_active_memory() + mx.get_cache_memory()
+            return max(os_frac, float(mlx_bytes) / float(mem.total))
+        except Exception:
+            pass
+    return os_frac
 
 
 def make_kv_cache(

@@ -35,6 +35,7 @@ from exo.worker.engines.mlx.models.deepseek_v41.model import (
     RoPE,
     _apply_rope,
     _collapse,
+    _collapse_norm,
     _expand,
     _extract_oa_slice,
     _head_partition,
@@ -250,7 +251,7 @@ class DSparkStage(nn.Module):
         cache: DSparkCache,
     ) -> tuple[mx.array, mx.array]:
         ffn_pre, attn_post, attn_comb = self.attn_hc.mixes(streams)
-        attn_in = self.input_layernorm(_collapse(streams, pre_mix))
+        attn_in = _collapse_norm(streams, pre_mix, self.input_layernorm)
         streams = _expand(
             self.self_attn(attn_in, context, cache),
             streams,
@@ -258,7 +259,7 @@ class DSparkStage(nn.Module):
             attn_comb,
         )
         next_pre, ffn_post, ffn_comb = self.ffn_hc.mixes(streams)
-        ffn_in = self.post_attention_layernorm(_collapse(streams, ffn_pre))
+        ffn_in = _collapse_norm(streams, ffn_pre, self.post_attention_layernorm)
         streams = _expand(self.mlp(ffn_in), streams, ffn_post, ffn_comb)
         return streams, next_pre
 
@@ -570,7 +571,7 @@ class DeepseekV41DSparkDrafter(nn.Module):
             streams, pre_mix = stage(streams, pre_mix, context, stage_cache)
         last = self.stages[-1]
         assert last.norm is not None
-        return last.norm(_collapse(streams, pre_mix))
+        return _collapse_norm(streams, pre_mix, last.norm)
 
     def draft_block(
         self,
@@ -1227,6 +1228,10 @@ def dspark_decode_stream(
             hidden = next_hidden[:, :n_commit, :]
             bonus = new_tokens[-1]
 
+            # Prevent Metal allocator buffer recycling bloat during long reasoning generations.
+            if rounds % 64 == 0 and mx.get_cache_memory() > 4 * 1024 * 1024 * 1024:
+                mx.clear_cache()
+
             for tok, lp_info in zip(new_tokens, new_lps, strict=True):
                 history.append(tok)
                 emitted += 1
@@ -1246,5 +1251,7 @@ def dspark_decode_stream(
                 f"(rounds={rounds}, avg_accept={avg_acc:.2f}/{avg_draft:.1f}, "
                 f"tok/round={emitted / rounds:.2f}, ms/round={ms_per_round:.2f})"
             )
+        draft_cache = []
+        mx.clear_cache()
         if ctx_mgr is not None:
             ctx_mgr.__exit__(None, None, None)

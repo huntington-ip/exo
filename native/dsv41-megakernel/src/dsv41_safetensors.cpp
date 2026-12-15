@@ -22,7 +22,7 @@ TensorDType parse_dtype(const std::string& s) {
   if (s == "BF16") return TensorDType::BF16;
   if (s == "F16") return TensorDType::F16;
   if (s == "F32") return TensorDType::F32;
-  if (s == "U8") return TensorDType::U8;
+  if (s == "U8" || s == "F8_E8M0") return TensorDType::U8;
   if (s == "I8") return TensorDType::I8;
   if (s == "F8_E4M3") return TensorDType::F8_E4M3;
   if (s == "I32") return TensorDType::I32;

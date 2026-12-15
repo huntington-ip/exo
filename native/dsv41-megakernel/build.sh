@@ -116,8 +116,11 @@ if [[ "$OS" == "Darwin" ]]; then
   codesign --force --sign - "$OUT_DIR/dsv41_server"
 
   echo "[dsv41-megakernel] Built macOS arm64 bundle:"
-  ls -lh "$OUT_DIR/dsv41_megakernel.metallib" "$OUT_DIR/libdsv41_megakernel.dylib" \
+  ls -lh "$OUT_DIR/dsv41_megakernel.metal" "$OUT_DIR/libdsv41_megakernel.dylib" \
          "$OUT_DIR/dsv41_bench_ceiling" "$OUT_DIR/dsv41_server"
+  if [[ -f "$OUT_DIR/dsv41_megakernel.metallib" ]]; then
+    ls -lh "$OUT_DIR/dsv41_megakernel.metallib"
+  fi
 else
   echo "[dsv41-megakernel] Building portable C++20 reference library + pure C++20 server (Linux)..."
   CXX="${CXX:-g++}"

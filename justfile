@@ -1,10 +1,8 @@
-export NIX_CONFIG := "extra-experimental-features = nix-command flakes"
-
 default: lint fmt
 all: lint fmt check
 
 fmt:
-    treefmt || nix fmt
+    uv run ruff format
 
 lint:
     uv run ruff check --fix
@@ -21,6 +19,9 @@ sync:
 sync-clean:
     uv sync --all-packages --extra mlx --force-reinstall --no-cache
 
+build-native:
+    bash scripts/install_jaccl_fast.sh
+
 rust-rebuild:
     PYO3_PYTHON="$(uv run python -c 'import sys; print(sys.executable)')" cargo run --bin stub_gen
     uv sync --reinstall-package exo_rs
@@ -32,7 +33,7 @@ build-dashboard:
     npm run build
     popd
 
-package: build-dashboard
+package: build-native build-dashboard
     uv run pyinstaller packaging/pyinstaller/exo.spec
     rm -rf build
 

@@ -257,6 +257,253 @@ _HC_EXPAND_BODY = r"""
     out[idx] = (T)(acc + bv);
 """
 
+_MHC_MIXES_SINKHORN_BODY = r"""
+    uint32_t tok = thread_position_in_grid.x;
+    uint32_t tokens = params[0];
+    uint32_t iters = params[1];
+    if (tok >= tokens) return;
+
+    const float eps = eps_buf[0];
+    const float s0 = scale[0];
+    const float s1 = scale[1];
+    const float s2 = scale[2];
+    const size_t m_base = (size_t)tok * 24u;
+    const size_t p_base = (size_t)tok * 4u;
+    const size_t c_base = (size_t)tok * 16u;
+
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        float v_pre = mix[m_base + i] * s0 + base[i];
+        pre_out[p_base + i] = (1.0f / (1.0f + exp(-v_pre))) + eps;
+        float v_post = mix[m_base + 4u + i] * s1 + base[4u + i];
+        post_out[p_base + i] = 2.0f / (1.0f + exp(-v_post));
+    }
+
+    float mat[16];
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        float row_max = -INFINITY;
+        float rv[4];
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            uint32_t k = 8u + r * 4u + c;
+            float v = mix[m_base + k] * s2 + base[k];
+            rv[c] = v;
+            row_max = fmax(row_max, v);
+        }
+        float denom = 0.0f;
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            float e = exp(rv[c] - row_max);
+            mat[r * 4u + c] = e;
+            denom += e;
+        }
+        float inv = 1.0f / denom;
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            mat[r * 4u + c] = mat[r * 4u + c] * inv + eps;
+        }
+    }
+
+    // Exact DeepSeek-V4.1 Sinkhorn order: columns first, then rows & cols (iters - 1) times.
+    uint32_t half_steps = (iters > 0u) ? (2u * iters - 1u) : 0u;
+    for (uint32_t step = 0u; step < half_steps; ++step) {
+        bool do_rows = (step & 1u) == 1u;
+        for (uint32_t a = 0u; a < 4u; ++a) {
+            float s = 0.0f;
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                s += do_rows ? mat[a * 4u + b] : mat[b * 4u + a];
+            }
+            float inv_d = 1.0f / (s + eps);
+            for (uint32_t b = 0u; b < 4u; ++b) {
+                uint32_t idx = do_rows ? (a * 4u + b) : (b * 4u + a);
+                mat[idx] *= inv_d;
+            }
+        }
+    }
+
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        comb_out[c_base + i] = mat[i];
+    }
+"""
+
+_HC_COLLAPSE_RMSNORM_BODY = r"""
+    uint32_t tg_id = threadgroup_position_in_grid.x;
+    uint32_t tid = thread_position_in_threadgroup.x;
+    uint32_t simd_lane = thread_index_in_simdgroup;
+    uint32_t simd_id = simdgroup_index_in_threadgroup;
+    uint32_t tokens = shape[0];
+    uint32_t H = shape[1];
+    uint32_t M = shape[2];
+    if (tg_id >= tokens) return;
+
+    size_t s_base = (size_t)tg_id * M * H;
+    size_t m_base = (size_t)tg_id * M;
+    float mv0 = mix[m_base + 0u];
+    float mv1 = (M > 1u) ? mix[m_base + 1u] : 0.0f;
+    float mv2 = (M > 2u) ? mix[m_base + 2u] : 0.0f;
+    float mv3 = (M > 3u) ? mix[m_base + 3u] : 0.0f;
+
+    float cached[32];
+    uint32_t n_cached = 0u;
+    float sum_sq = 0.0f;
+    for (uint32_t h = tid; h < H; h += 256u) {
+        float acc = mv0 * (float)streams[s_base + h];
+        if (M > 1u) acc += mv1 * (float)streams[s_base + (size_t)H + h];
+        if (M > 2u) acc += mv2 * (float)streams[s_base + (size_t)2u * H + h];
+        if (M > 3u) acc += mv3 * (float)streams[s_base + (size_t)3u * H + h];
+        for (uint32_t m = 4u; m < M; ++m) {
+            acc += mix[m_base + m] * (float)streams[s_base + (size_t)m * H + h];
+        }
+        float vf = (float)((T)acc);
+        sum_sq += vf * vf;
+        if (n_cached < 32u) {
+            cached[n_cached] = vf;
+        }
+        n_cached++;
+    }
+
+    sum_sq = simd_sum(sum_sq);
+    threadgroup float tg_sq[8];
+    if (simd_lane == 0u) tg_sq[simd_id] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        float v = (simd_lane < 8u) ? tg_sq[simd_lane] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane == 0u) tg_sq[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = rsqrt(tg_sq[0] / (float)H + eps_buf[0]);
+
+    size_t out_base = (size_t)tg_id * H;
+    uint32_t ci = 0u;
+    for (uint32_t h = tid; h < H; h += 256u) {
+        float vf;
+        if (ci < 32u) {
+            vf = cached[ci];
+        } else {
+            float acc = 0.0f;
+            for (uint32_t m = 0u; m < M; ++m) {
+                acc += mix[m_base + m] * (float)streams[s_base + (size_t)m * H + h];
+            }
+            vf = (float)((T)acc);
+        }
+        out[out_base + h] = (T)(vf * inv_rms * (float)weight[h]);
+        ci++;
+    }
+"""
+
+_ROUTER_BF16_SCORE_BODY = r"""
+    uint32_t tg_id = threadgroup_position_in_grid.x;
+    uint32_t simd_id = simdgroup_index_in_threadgroup;
+    uint32_t simd_lane = thread_index_in_simdgroup;
+    uint32_t S = params[0];
+    uint32_t E = params[1];
+    uint32_t H = params[2];
+    uint32_t mode = params[3];
+
+    uint32_t global_row = tg_id * 8u + simd_id;
+    uint32_t total_rows = S * E;
+    if (global_row >= total_rows) return;
+
+    uint32_t s = global_row / E;
+    uint32_t e = global_row % E;
+    size_t x_off = (size_t)s * H;
+    size_t w_off = (size_t)e * H;
+    float inv_temp = fparams[0];
+
+    float acc = 0.0f;
+    uint32_t h4 = H >> 2u;
+    for (uint32_t i = simd_lane; i < h4; i += 32u) {
+        uint32_t k = i << 2u;
+        acc += (float)x[x_off + k]      * (float)w[w_off + k]
+             + (float)x[x_off + k + 1u] * (float)w[w_off + k + 1u]
+             + (float)x[x_off + k + 2u] * (float)w[w_off + k + 2u]
+             + (float)x[x_off + k + 3u] * (float)w[w_off + k + 3u];
+    }
+    for (uint32_t k = (h4 << 2u) + simd_lane; k < H; k += 32u) {
+        acc += (float)x[x_off + k] * (float)w[w_off + k];
+    }
+    acc = simd_sum(acc);
+
+    if (simd_lane == 0u) {
+        float logit = acc * inv_temp;
+        float sc;
+        if (mode == 1u) {
+            sc = 1.0f / (1.0f + exp(-logit));
+        } else {
+            float sp = (logit > 20.0f) ? logit : ((logit < -20.0f) ? exp(logit) : log(1.0f + exp(logit)));
+            sc = sqrt(sp);
+        }
+        scores_out[global_row] = sc;
+        biased_out[global_row] = sc + bias[e];
+    }
+"""
+
+_ROUTER_TOPK_NORM_BODY = r"""
+    uint32_t s = threadgroup_position_in_grid.x;
+    uint32_t lane = thread_index_in_simdgroup;
+    uint32_t S = params[0];
+    uint32_t E = params[1];
+    uint32_t K = params[2];
+    uint32_t norm_prob = params[3];
+    if (s >= S) return;
+
+    float route_scale = fparams[0];
+    size_t base = (size_t)s * E;
+
+    uint32_t chosen_idx[16];
+    float chosen_sc[16];
+    float w_sum = 0.0f;
+
+    for (uint32_t ki = 0u; ki < K; ++ki) {
+        float best_v = -INFINITY;
+        uint32_t best_e = 0xFFFFFFFFu;
+        for (uint32_t e = lane; e < E; e += 32u) {
+            bool used = false;
+            for (uint32_t p = 0u; p < ki; ++p) {
+                if (chosen_idx[p] == e) { used = true; break; }
+            }
+            if (used) continue;
+            float bv = biased[base + e];
+            if (bv > best_v || (bv == best_v && e < best_e)) {
+                best_v = bv;
+                best_e = e;
+            }
+        }
+        float g_max = simd_max(best_v);
+        uint32_t cand_e = (best_v == g_max) ? best_e : 0xFFFFFFFFu;
+        uint32_t win_e = simd_min(cand_e);
+        chosen_idx[ki] = win_e;
+        float sc = scores[base + win_e];
+        chosen_sc[ki] = sc;
+        w_sum += sc;
+    }
+
+    if (lane == 0u) {
+        float denom = (norm_prob != 0u && K > 1u) ? (w_sum + 1e-20f) : 1.0f;
+        float inv_denom = route_scale / denom;
+        size_t out_base = (size_t)s * K;
+        for (uint32_t ki = 0u; ki < K; ++ki) {
+            idx_out[out_base + ki] = chosen_idx[ki];
+            w_out[out_base + ki] = chosen_sc[ki] * inv_denom;
+        }
+    }
+"""
+
+_MOE_WEIGHTED_SUM_SHARED_BODY = r"""
+    uint32_t idx = thread_position_in_grid.x;
+    uint32_t S = shape[0];
+    uint32_t K = shape[1];
+    uint32_t H = shape[2];
+    uint32_t total = S * H;
+    if (idx >= total) return;
+    uint32_t s = idx / H;
+    uint32_t h = idx % H;
+    size_t r_base = (size_t)s * K * H + h;
+    size_t w_base = (size_t)s * K;
+    float acc = (float)shared_out[idx];
+    for (uint32_t k = 0u; k < K; ++k) {
+        acc += (float)routed[r_base + (size_t)k * H] * weights[w_base + k];
+    }
+    out[idx] = (T)acc;
+"""
+
 
 @lru_cache(maxsize=1)
 def _fp8_s1_kernel():
@@ -327,6 +574,56 @@ def _hc_expand_kernel():
         input_names=["streams", "branch", "post", "comb", "shape"],
         output_names=["out"],
         source=_HC_EXPAND_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _mhc_mixes_sinkhorn_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_mhc_mixes_sinkhorn",
+        input_names=["mix", "scale", "base", "eps_buf", "params"],
+        output_names=["pre_out", "post_out", "comb_out"],
+        source=_MHC_MIXES_SINKHORN_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _hc_collapse_rmsnorm_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_hc_collapse_rmsnorm",
+        input_names=["streams", "mix", "weight", "eps_buf", "shape"],
+        output_names=["out"],
+        source=_HC_COLLAPSE_RMSNORM_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _router_bf16_score_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_router_bf16_score",
+        input_names=["x", "w", "bias", "fparams", "params"],
+        output_names=["scores_out", "biased_out"],
+        source=_ROUTER_BF16_SCORE_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _router_topk_norm_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_router_topk_norm",
+        input_names=["scores", "biased", "fparams", "params"],
+        output_names=["idx_out", "w_out"],
+        source=_ROUTER_TOPK_NORM_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _moe_weighted_sum_shared_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_moe_weighted_sum_shared",
+        input_names=["routed", "weights", "shared_out", "shape"],
+        output_names=["out"],
+        source=_MOE_WEIGHTED_SUM_SHARED_BODY,
     )
 
 
@@ -637,5 +934,178 @@ def hc_expand_fast(
         threadgroup=(min(256, total), 1, 1),
         output_shapes=[(b, l, m, h)],
         output_dtypes=[streams.dtype],
+    )[0]
+    return out
+
+
+def mhc_mixes_sinkhorn_fast(
+    mix: mx.array,
+    scale: mx.array,
+    base: mx.array,
+    hc_eps: float,
+    iters: int,
+) -> tuple[mx.array, mx.array, mx.array] | None:
+    """Single-launch fused mHC scale+base+split+sigmoid+softmax+Sinkhorn (hc=4)."""
+    if (
+        not _gpu_kernels_enabled()
+        or mix.size == 0
+        or mix.shape[-1] != 24
+        or iters < 1
+    ):
+        return None
+    lead = mix.shape[:-1]
+    tokens = int(mix.size // 24)
+    params = mx.array([tokens, int(iters)], dtype=mx.uint32)
+    eps_buf = mx.array([float(hc_eps)], dtype=mx.float32)
+    pre, post, comb = _mhc_mixes_sinkhorn_kernel()(
+        inputs=[
+            mix.astype(mx.float32).reshape(-1),
+            scale.astype(mx.float32).reshape(-1),
+            base.astype(mx.float32).reshape(-1),
+            eps_buf,
+            params,
+        ],
+        grid=(tokens, 1, 1),
+        threadgroup=(min(64, tokens), 1, 1),
+        output_shapes=[(*lead, 4), (*lead, 4), (*lead, 4, 4)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return pre, post, comb
+
+
+def hc_collapse_rmsnorm_fast(
+    streams: mx.array,
+    mix: mx.array,
+    weight: mx.array,
+    eps: float,
+) -> mx.array | None:
+    """Single-launch fused mHC collapse + RMSNorm [B, L, M, H] -> [B, L, H]."""
+    if (
+        not _gpu_kernels_enabled()
+        or streams.size == 0
+        or streams.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or weight.dtype != streams.dtype
+    ):
+        return None
+    b, l, m, h = streams.shape
+    tokens = b * l
+    shape_arr = mx.array([tokens, h, m], dtype=mx.uint32)
+    eps_buf = mx.array([float(eps)], dtype=mx.float32)
+    out = _hc_collapse_rmsnorm_kernel()(
+        inputs=[
+            streams.reshape(-1),
+            mix.astype(mx.float32).reshape(-1),
+            weight.reshape(-1),
+            eps_buf,
+            shape_arr,
+        ],
+        template=[("T", streams.dtype)],
+        grid=(tokens * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, l, h)],
+        output_dtypes=[streams.dtype],
+    )[0]
+    return out
+
+
+def router_bf16_topk_fast(
+    x: mx.array,
+    weight: mx.array,
+    bias: mx.array,
+    *,
+    score_func: str,
+    gate_temp: float,
+    top_k: int,
+    norm_topk_prob: bool,
+    route_scale: float,
+) -> tuple[mx.array, mx.array] | None:
+    """Fused BF16-native MoE router GEMV + sqrtsoftplus/sigmoid + bias + Top-K + norm.
+
+    Reads weight directly in BF16 (eliminating the 314 MB/token FP32 weight cast across
+    40 layers on DeepSeek-V4.1) and fuses scoring + exact Top-K into 2 Metal dispatches.
+    """
+    if (
+        not _gpu_kernels_enabled()
+        or x.size == 0
+        or x.ndim != 2
+        or score_func not in ("sqrtsoftplus", "sigmoid")
+        or top_k < 1
+        or top_k > 16
+        or x.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or weight.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        return None
+    s_dim, h_dim = int(x.shape[0]), int(x.shape[1])
+    e_dim = int(weight.shape[0])
+    # For large prefill batches (S > 32), MLX's tiled GEMM is faster for the matmul;
+    # for decode / speculative verify (S <= 32), direct BF16 SIMD GEMV + Top-K wins big.
+    if s_dim > 32:
+        return None
+    mode = 1 if score_func == "sigmoid" else 0
+    total_rows = s_dim * e_dim
+    num_tgs = (total_rows + 7) // 8
+    score_params = mx.array([s_dim, e_dim, h_dim, mode], dtype=mx.uint32)
+    score_fparams = mx.array([1.0 / float(gate_temp)], dtype=mx.float32)
+    scores, biased = _router_bf16_score_kernel()(
+        inputs=[
+            x.reshape(-1),
+            weight.reshape(-1),
+            bias.astype(mx.float32).reshape(-1),
+            score_fparams,
+            score_params,
+        ],
+        grid=(num_tgs * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(s_dim, e_dim), (s_dim, e_dim)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+    topk_params = mx.array(
+        [s_dim, e_dim, int(top_k), 1 if norm_topk_prob else 0], dtype=mx.uint32
+    )
+    topk_fparams = mx.array([float(route_scale)], dtype=mx.float32)
+    chosen, weights = _router_topk_norm_kernel()(
+        inputs=[
+            scores.reshape(-1),
+            biased.reshape(-1),
+            topk_fparams,
+            topk_params,
+        ],
+        grid=(s_dim * 32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(s_dim, int(top_k)), (s_dim, int(top_k))],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
+    return chosen, weights
+
+
+def moe_weighted_sum_add_shared_fast(
+    routed: mx.array,
+    weights: mx.array,
+    shared_out: mx.array,
+) -> mx.array | None:
+    """Single-launch fused sum_k(routed[s, k, h] * weights[s, k]) + shared_out[s, h]."""
+    if (
+        not _gpu_kernels_enabled()
+        or routed.size == 0
+        or routed.ndim != 3
+        or routed.dtype != shared_out.dtype
+        or routed.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        return None
+    s_dim, k_dim, h_dim = int(routed.shape[0]), int(routed.shape[1]), int(routed.shape[2])
+    total = s_dim * h_dim
+    shape_arr = mx.array([s_dim, k_dim, h_dim], dtype=mx.uint32)
+    out = _moe_weighted_sum_shared_kernel()(
+        inputs=[
+            routed.reshape(-1),
+            weights.astype(mx.float32).reshape(-1),
+            shared_out.reshape(-1),
+            shape_arr,
+        ],
+        template=[("T", routed.dtype)],
+        grid=(total, 1, 1),
+        threadgroup=(min(256, total), 1, 1),
+        output_shapes=[(s_dim, h_dim)],
+        output_dtypes=[routed.dtype],
     )[0]
     return out

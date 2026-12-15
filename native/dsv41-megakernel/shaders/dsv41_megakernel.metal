@@ -213,12 +213,13 @@ inline void grid_sync(
   if (tid_in_tg == 0) {
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     uint my_epoch = atomic_load_explicit(&barrier->epoch, memory_order_relaxed);
-    uint prev = atomic_fetch_add_explicit(&barrier->arrived, 1u, memory_order_acq_rel);
+    uint prev = atomic_fetch_add_explicit(&barrier->arrived, 1u, memory_order_relaxed);
     if (prev + 1u == num_tgs) {
       atomic_store_explicit(&barrier->arrived, 0u, memory_order_relaxed);
-      atomic_store_explicit(&barrier->epoch, my_epoch + 1u, memory_order_release);
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+      atomic_store_explicit(&barrier->epoch, my_epoch + 1u, memory_order_relaxed);
     } else {
-      while (atomic_load_explicit(&barrier->epoch, memory_order_acquire) == my_epoch) {
+      while (atomic_load_explicit(&barrier->epoch, memory_order_relaxed) == my_epoch) {
       }
     }
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
@@ -239,8 +240,9 @@ inline void uma_rdma_handoff(
     mbox->gpu_to_cpu_bytes = payload_bytes;
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     uint next_seq = atomic_load_explicit(&mbox->gpu_to_cpu_seq, memory_order_relaxed) + 1u;
-    atomic_store_explicit(&mbox->gpu_to_cpu_seq, next_seq, memory_order_release);
-    while (atomic_load_explicit(&mbox->cpu_to_gpu_seq, memory_order_acquire) < next_seq) {
+    atomic_store_explicit(&mbox->gpu_to_cpu_seq, next_seq, memory_order_relaxed);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    while (atomic_load_explicit(&mbox->cpu_to_gpu_seq, memory_order_relaxed) < next_seq) {
     }
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   }
@@ -994,9 +996,10 @@ kernel void dsv41_sparse_mla_2kv_splitk(
     constant SplitKParams& sp            [[buffer(7)]],
     constant KernelRunArgs& args         [[buffer(8)]],
     uint2 tg_pos                         [[threadgroup_position_in_grid]],
-    uint tid                             [[thread_position_in_threadgroup]],
+    uint2 tid2                           [[thread_position_in_threadgroup]],
     uint simd_lane                       [[thread_index_in_simdgroup]],
     uint simd_id                         [[simdgroup_index_in_threadgroup]]) {
+  const uint tid = tid2.x;
   const uint row_head = tg_pos.x;
   const uint sk = tg_pos.y;
   const uint s = row_head / args.local_heads;

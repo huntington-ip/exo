@@ -834,12 +834,16 @@ def mlx_generate(
 
             if is_done:
                 mx_barrier(group)
+                caches = []
+                mx.clear_cache()
                 return
 
             if max_stop_len > 0 and len(accumulated_text) > max_stop_len:
                 accumulated_text = accumulated_text[-max_stop_len:]
 
         mx_barrier(group)
+        caches = []
+        mx.clear_cache()
         return
 
     maybe_vision_ctx = (
@@ -1037,6 +1041,8 @@ def mlx_generate(
 
         if is_done:
             mx_barrier(group)
+            caches = []
+            mx.clear_cache()
             break
 
         # Limit accumulated_text to what's needed for stop sequence detection

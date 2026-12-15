@@ -128,7 +128,7 @@ inline void copy_to_bf16(const uint8_t* data, TensorDType dt, size_t elem_offset
 }
 
 inline uint8_t scale_elem_to_ue8m0(const uint8_t* data, TensorDType dt, size_t idx) {
-  if (dt == TensorDType::U8 || dt == TensorDType::F8_E4M3) return data[idx];
+  if (dt == TensorDType::U8 || dt == TensorDType::I8 || dt == TensorDType::F8_E4M3) return data[idx];
   float f = 1.0f;
   if (dt == TensorDType::F32) f = reinterpret_cast<const float*>(data)[idx];
   else if (dt == TensorDType::BF16) f = quant::bf16_to_f32(reinterpret_cast<const uint16_t*>(data)[idx]);
@@ -165,8 +165,8 @@ bool load_mxfp8_sliced(
     uint32_t r_cnt,
     uint32_t c0,
     uint32_t c_cnt,
-    id<MTLBuffer>& out_q,
-    id<MTLBuffer>& out_s,
+    id<MTLBuffer> __strong& out_q,
+    id<MTLBuffer> __strong& out_s,
     uint64_t& gpu_bytes) {
   const TensorEntry* w = find_any(m, raw_prefix + ".weight", alt_prefix + ".weight");
   const TensorEntry* s = find_any(m, raw_prefix + ".scale", alt_prefix + ".scales");
@@ -183,7 +183,7 @@ bool load_mxfp8_sliced(
   auto* dst_q = static_cast<uint8_t*>([out_q contents]);
   auto* dst_s = static_cast<uint8_t*>([out_s contents]);
 
-  if (w->dtype == TensorDType::U8 || w->dtype == TensorDType::F8_E4M3) {
+  if (w->dtype == TensorDType::U8 || w->dtype == TensorDType::I8 || w->dtype == TensorDType::F8_E4M3) {
     for (uint32_t r = 0; r < r_cnt; ++r) {
       std::memcpy(dst_q + size_t(r) * c_cnt, w_data + size_t(r0 + r) * K_full + c0, c_cnt);
     }
@@ -301,7 +301,7 @@ bool load_sharded_metal_weights(
         const std::string rp = "layers." + std::to_string(l);
         const std::string ap = "model.layers." + std::to_string(l);
 
-        auto load_f32_buf = [&](const std::string& rk, const std::string& ak, size_t elems, id<MTLBuffer>& dst) {
+        auto load_f32_buf = [&](const std::string& rk, const std::string& ak, size_t elems, id<MTLBuffer> __strong& dst) {
           dst = alloc_shared(device, elems * sizeof(float), local_bytes);
           if (const auto* tv = find_any(m, rk, ak)) {
             copy_to_f32(shards.ptr_for(*tv), tv->dtype, 0, std::min(elems, elem_count_of(*tv)),

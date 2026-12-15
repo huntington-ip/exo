@@ -1,3 +1,4 @@
+import gc
 import itertools
 import time
 from collections import deque
@@ -13,7 +14,7 @@ from exo.shared.constants import EXO_MAX_CONCURRENT_REQUESTS
 from exo.shared.request_errors import user_facing_detail
 from exo.shared.types.chunks import ErrorChunk, GenerationChunk, PrefillProgressChunk
 from exo.shared.types.common import ModelId
-from exo.shared.types.events import ChunkGenerated, RunnerEvent, RunnerHeartbeat, RunnerHeartbeat
+from exo.shared.types.events import ChunkGenerated, RunnerEvent, RunnerHeartbeat
 from exo.shared.types.tasks import (
     CANCEL_ALL_TASKS,
     GenerationTask,
@@ -44,6 +45,7 @@ from exo.worker.engines.mlx.utils_mlx import (
     apply_chat_template,
     mx_all_gather_tasks,
     mx_any,
+    reset_wired_limit,
 )
 from exo.worker.engines.mlx.vision import VisionProcessor
 from exo.worker.runner.bootstrap import logger
@@ -370,7 +372,23 @@ class SequentialGenerator(Engine):
         )
 
     def close(self) -> None:
-        del self.model, self.tokenizer, self.group
+        if self.kv_prefix_cache is not None:
+            self.kv_prefix_cache.clear()
+            self.kv_prefix_cache = None
+        if hasattr(self, "model") and self.model is not None and hasattr(self.model, "close"):
+            try:
+                self.model.close()  # type: ignore[operator]
+            except Exception:
+                pass
+        if hasattr(self, "model"):
+            del self.model
+        if hasattr(self, "tokenizer"):
+            del self.tokenizer
+        if hasattr(self, "group"):
+            del self.group
+        gc.collect()
+        mx.clear_cache()
+        reset_wired_limit()
 
     def serve_prefill(self, request: PrefillRequest, wfile: BinaryIO) -> None:
         cache = run_prefill_for_request(
@@ -658,7 +676,23 @@ class BatchGenerator(Engine):
 
     def close(self) -> None:
         self._gen.close()
-        del self.model, self.tokenizer, self.group
+        if self.kv_prefix_cache is not None:
+            self.kv_prefix_cache.clear()
+            self.kv_prefix_cache = None
+        if hasattr(self, "model") and self.model is not None and hasattr(self.model, "close"):
+            try:
+                self.model.close()  # type: ignore[operator]
+            except Exception:
+                pass
+        if hasattr(self, "model"):
+            del self.model
+        if hasattr(self, "tokenizer"):
+            del self.tokenizer
+        if hasattr(self, "group"):
+            del self.group
+        gc.collect()
+        mx.clear_cache()
+        reset_wired_limit()
 
     def serve_prefill(self, request: PrefillRequest, wfile: BinaryIO) -> None:
         cache = run_prefill_for_request(

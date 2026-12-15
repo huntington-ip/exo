@@ -56,7 +56,11 @@ from exo.worker.engines.mlx.kernels.fp8_fast import (
     clamped_swiglu_fast,
     fake_quant_fp8_fast,
     hc_collapse_fast,
+    hc_collapse_rmsnorm_fast,
     hc_expand_fast,
+    mhc_mixes_sinkhorn_fast,
+    moe_weighted_sum_add_shared_fast,
+    router_bf16_topk_fast,
 )
 
 IntArray = npt.NDArray[np.int64]
@@ -379,7 +383,14 @@ class HyperConnection(nn.Module):
     def mixes(self, streams: mx.array) -> tuple[mx.array, mx.array, mx.array]:
         flat = streams.reshape(*streams.shape[:2], -1).astype(mx.float32)
         flat = mx.fast.rms_norm(flat, None, self.norm_eps)
-        mix = (flat @ self.fn.T) * self.scale[self._scale_ids] + self.base
+        raw = flat @ self.fn.T
+        if self.hc == 4:
+            fast = mhc_mixes_sinkhorn_fast(
+                raw, self.scale, self.base, self.hc_eps, self.iters
+            )
+            if fast is not None:
+                return fast
+        mix = raw * self.scale[self._scale_ids] + self.base
         pre, post, comb = mx.split(mix, [self.hc, 2 * self.hc], axis=-1)
         pre = mx.sigmoid(pre) + self.hc_eps
         post = 2.0 * mx.sigmoid(post)
@@ -394,6 +405,17 @@ def _collapse(streams: mx.array, mix: mx.array) -> mx.array:
         return fast
     out = mx.sum(mix[..., None] * streams.astype(mx.float32), axis=2)
     return out.astype(streams.dtype)
+
+
+def _collapse_norm(
+    streams: mx.array, mix: mx.array, norm: nn.RMSNorm
+) -> mx.array:
+    weight = getattr(norm, "weight", None)
+    if weight is not None:
+        fast = hc_collapse_rmsnorm_fast(streams, mix, weight, norm.eps)
+        if fast is not None:
+            return fast
+    return norm(_collapse(streams, mix))
 
 
 def _expand(
@@ -676,6 +698,12 @@ class HostEngramTable:
         )
         w_fd = os.open(w_path, os.O_RDONLY)
         s_fd = os.open(s_path, os.O_RDONLY)
+        if sys.platform == "darwin":
+            for fd in (w_fd, s_fd):
+                try:
+                    fcntl.fcntl(fd, _F_NOCACHE, 1)
+                except OSError:
+                    pass
         return cls(
             weight=w_map,
             scale=s_map,
@@ -686,6 +714,30 @@ class HostEngramTable:
             row_bytes=int(w_shape[1]),
             scale_bytes=int(s_shape[1]),
         )
+
+    def close(self) -> None:
+        if self.weight_fd >= 0:
+            try:
+                os.close(self.weight_fd)
+            except OSError:
+                pass
+            self.weight_fd = -1
+        if self.scale_fd >= 0:
+            try:
+                os.close(self.scale_fd)
+            except OSError:
+                pass
+            self.scale_fd = -1
+        for arr in (self.weight, self.scale):
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+
+    def __del__(self) -> None:
+        self.close()
 
     def gather(self, ids: IntArray) -> tuple[mx.array, mx.array]:
         shape = [np.size(ids, axis) for axis in range(ids.ndim)]
@@ -812,6 +864,8 @@ class EngramEmbedding(nn.Module):
                 mx.eval(w_arr, s_arr)
                 w_chunks.append(w_arr)
                 s_chunks.append(s_arr)
+                if len(w_chunks) % 4 == 0:
+                    mx.clear_cache()
                 offset_rows += n
         finally:
             os.close(w_fd)
@@ -823,6 +877,15 @@ class EngramEmbedding(nn.Module):
         self._shard_row_end = row_end
         self._shard_group = group
         self._shard_u32 = use_u32
+        mx.clear_cache()
+
+    def close(self) -> None:
+        if self._host is not None:
+            self._host.close()
+            self._host = None
+        self._shard_weights = None
+        self._shard_scales = None
+        self._shard_group = None
 
     @staticmethod
     def dequantize(rows: mx.array, scales: mx.array, dtype: mx.Dtype) -> mx.array:
@@ -974,14 +1037,22 @@ class Engram(nn.Module):
 class LayerCache:
     """Cache for one layer: the sliding window, the closed compressed groups and their
     index keys, the rows of the group still filling up, and, for an engram layer, the
-    n-gram history (the last compressed token ids)."""
+    n-gram history (the last compressed token ids).
+
+    Uses step-256 pre-allocated buffers for ``compress_kv`` and ``index_k`` to eliminate
+    O(N^2) per-token Metal buffer reallocation and allocator cache fragmentation.
+    """
+
+    _CHUNK_STEP: int = 256
 
     def __init__(self, window_size: int):
         self.window_size = window_size
         self.offset = 0
         self.window: mx.array | None = None
-        self.compress_kv: mx.array | None = None
-        self.index_k: mx.array | None = None
+        self._ckv_buf: mx.array | None = None
+        self._ckv_len: int = 0
+        self._ik_buf: mx.array | None = None
+        self._ik_len: int = 0
         self.pending_kv: mx.array | None = None
         self.pending_gate: mx.array | None = None
         self.ngram_history: mx.array | None = None
@@ -992,6 +1063,57 @@ class LayerCache:
         self._step_old_pending: int = 0
         self._step_ratio: int = 0
         self._step_ngram_window: mx.array | None = None
+
+    @property
+    def compress_kv(self) -> mx.array | None:
+        if self._ckv_buf is None or self._ckv_len <= 0:
+            return None
+        return self._ckv_buf[:, : self._ckv_len]
+
+    @compress_kv.setter
+    def compress_kv(self, value: mx.array | None) -> None:
+        self._ckv_buf = value
+        self._ckv_len = 0 if value is None else int(value.shape[1])
+
+    @property
+    def index_k(self) -> mx.array | None:
+        if self._ik_buf is None or self._ik_len <= 0:
+            return None
+        return self._ik_buf[:, : self._ik_len]
+
+    @index_k.setter
+    def index_k(self, value: mx.array | None) -> None:
+        self._ik_buf = value
+        self._ik_len = 0 if value is None else int(value.shape[1])
+
+    @classmethod
+    def _append_chunked(
+        cls, buf: mx.array | None, cur_len: int, new: mx.array
+    ) -> tuple[mx.array, int]:
+        add = int(new.shape[1])
+        if add == 0 and buf is not None:
+            return buf, cur_len
+        new_len = cur_len + add
+        if buf is None or new_len > int(buf.shape[1]):
+            step = cls._CHUNK_STEP
+            alloc = ((new_len + step - 1) // step) * step
+            new_shape = (new.shape[0], alloc, *new.shape[2:])
+            grown = mx.zeros(new_shape, dtype=new.dtype)
+            if buf is not None and cur_len > 0:
+                grown[:, :cur_len] = buf[:, :cur_len]
+            buf = grown
+        buf[:, cur_len:new_len] = new
+        return buf, new_len
+
+    def append_compress_kv(self, kv: mx.array) -> None:
+        self._ckv_buf, self._ckv_len = self._append_chunked(
+            self._ckv_buf, self._ckv_len, kv
+        )
+
+    def append_index_k(self, k: mx.array) -> None:
+        self._ik_buf, self._ik_len = self._append_chunked(
+            self._ik_buf, self._ik_len, k
+        )
 
     def update_window(self, kv: mx.array) -> mx.array:
         """The window with kv appended; keeps the last window_size rows."""
@@ -1012,7 +1134,18 @@ class LayerCache:
 
     @property
     def state(self) -> list[mx.array]:
-        return [a for a in self._arrays() if a is not None]
+        out: list[mx.array] = []
+        for a in (
+            self.window,
+            self._ckv_buf if self._ckv_len > 0 else None,
+            self._ik_buf if self._ik_len > 0 else None,
+            self.pending_kv,
+            self.pending_gate,
+            self.ngram_history,
+        ):
+            if a is not None:
+                out.append(a)
+        return out
 
     def is_trimmable(self) -> bool:
         # Evicted window rows and closed compressed groups cannot be restored.
@@ -1023,29 +1156,37 @@ class LayerCache:
 
     @property
     def nbytes(self) -> int:
-        return sum(a.nbytes for a in self._arrays() if a is not None)
+        return sum(a.nbytes for a in self.state)
 
     def prefix_cache_snapshot(self) -> Self:
-        """An independent copy (exo's prefix cache). The arrays are immutable, so the copy
-        shares them; they are evaluated so the snapshot holds no lazy graph."""
-        mx.eval(*self.state)
+        """An independent compact copy (exo's prefix cache) holding no mutable backing slack."""
         copy = type(self)(self.window_size)
         copy.offset = self.offset
         copy.window = self.window
-        copy.compress_kv = self.compress_kv
-        copy.index_k = self.index_k
+        if self._ckv_buf is not None and self._ckv_len > 0:
+            # Materialize an exact-length copy so active decode never aliases cached slack.
+            copy.compress_kv = mx.array(self._ckv_buf[:, : self._ckv_len])
+        if self._ik_buf is not None and self._ik_len > 0:
+            copy.index_k = mx.array(self._ik_buf[:, : self._ik_len])
         copy.pending_kv = self.pending_kv
         copy.pending_gate = self.pending_gate
         copy.ngram_history = self.ngram_history
+        if copy.state:
+            mx.eval(*copy.state)
         return copy
 
-    def shallow_snapshot(self) -> tuple[int, mx.array | None, mx.array | None, mx.array | None, mx.array | None, mx.array | None, mx.array | None]:
-        """Zero-copy snapshot for speculative verification rollback (arrays are immutable)."""
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        snap = self.prefix_cache_snapshot()
+        memo[id(self)] = snap
+        return snap
+
+    def shallow_snapshot(self) -> tuple[int, mx.array | None, int, int, mx.array | None, mx.array | None, mx.array | None]:
+        """O(1) snapshot for speculative verification rollback."""
         return (
             self.offset,
             self.window,
-            self.compress_kv,
-            self.index_k,
+            self._ckv_len,
+            self._ik_len,
             self.pending_kv,
             self.pending_gate,
             self.ngram_history,
@@ -1053,17 +1194,21 @@ class LayerCache:
 
     def restore_shallow(
         self,
-        snap: tuple[int, mx.array | None, mx.array | None, mx.array | None, mx.array | None, mx.array | None, mx.array | None],
+        snap: tuple[int, mx.array | None, int, int, mx.array | None, mx.array | None, mx.array | None],
     ) -> None:
         (
             self.offset,
             self.window,
-            self.compress_kv,
-            self.index_k,
+            self._ckv_len,
+            self._ik_len,
             self.pending_kv,
             self.pending_gate,
             self.ngram_history,
         ) = snap
+        if self._ckv_len == 0:
+            self._ckv_buf = None
+        if self._ik_len == 0:
+            self._ik_buf = None
         self._step_kv = None
         self._step_gate = None
         self._step_old_pending = 0
@@ -1072,7 +1217,7 @@ class LayerCache:
 
     def rollback_speculative(
         self,
-        snap: tuple[int, mx.array | None, mx.array | None, mx.array | None, mx.array | None, mx.array | None, mx.array | None],
+        snap: tuple[int, mx.array | None, int, int, mx.array | None, mx.array | None, mx.array | None],
         *,
         n_commit: int,
         total_len: int,
@@ -1088,7 +1233,7 @@ class LayerCache:
         if n_commit <= 0:
             self.restore_shallow(snap)
             return
-        old_offset, old_win, old_ckv, old_ik, _old_pkv, _old_pgate, _old_ngram = snap
+        old_offset, old_win, old_ckv_len, old_ik_len, _old_pkv, _old_pgate, _old_ngram = snap
         assert total_len <= self.window_size, (
             f"rollback_speculative requires total_len={total_len} <= window_size={self.window_size}"
         )
@@ -1106,33 +1251,25 @@ class LayerCache:
             keep_total = self._step_old_pending + n_commit
             keep_groups = keep_total // ratio
             full_keep = keep_groups * ratio
-            if self.compress_kv is not None:
-                old_ckv_len = 0 if old_ckv is None else int(old_ckv.shape[1])
-                new_ckv_len = old_ckv_len + keep_groups
-                self.compress_kv = (
-                    None if new_ckv_len == 0 else self.compress_kv[:, :new_ckv_len]
-                )
-            if self.index_k is not None:
-                old_ik_len = 0 if old_ik is None else int(old_ik.shape[1])
-                new_ik_len = old_ik_len + keep_groups
-                self.index_k = (
-                    None if new_ik_len == 0 else self.index_k[:, :new_ik_len]
-                )
+            if self._ckv_buf is not None:
+                self._ckv_len = old_ckv_len + keep_groups
+                if self._ckv_len == 0:
+                    self._ckv_buf = None
+            if self._ik_buf is not None:
+                self._ik_len = old_ik_len + keep_groups
+                if self._ik_len == 0:
+                    self._ik_buf = None
             self.pending_kv = self._step_kv[:, full_keep:keep_total]
             self.pending_gate = self._step_gate[:, full_keep:keep_total]
         else:
-            if self.compress_kv is not None:
-                old_ckv_len = 0 if old_ckv is None else int(old_ckv.shape[1])
-                new_ckv_len = old_ckv_len + n_commit
-                self.compress_kv = (
-                    None if new_ckv_len == 0 else self.compress_kv[:, :new_ckv_len]
-                )
-            if self.index_k is not None:
-                old_ik_len = 0 if old_ik is None else int(old_ik.shape[1])
-                new_ik_len = old_ik_len + n_commit
-                self.index_k = (
-                    None if new_ik_len == 0 else self.index_k[:, :new_ik_len]
-                )
+            if self._ckv_buf is not None:
+                self._ckv_len = old_ckv_len + n_commit
+                if self._ckv_len == 0:
+                    self._ckv_buf = None
+            if self._ik_buf is not None:
+                self._ik_len = old_ik_len + n_commit
+                if self._ik_len == 0:
+                    self._ik_buf = None
 
         if self._step_ngram_window is not None and self.ngram_history is not None:
             h_len = int(self.ngram_history.shape[1])
@@ -1838,14 +1975,14 @@ class Attention(nn.Module):
                 scale=self.ratio,
             )
             kv = fake_quant_fp4(kv, block_size=16, e4m3_scale=True)
-            cache.compress_kv = _append(cache.compress_kv, kv)
+            cache.append_compress_kv(kv)
             if self.is_index_source:
                 k = self.indexer.k_norm(self.indexer.k_proj(latent))
                 k = _apply_rope(
                     k, self.rope, rope_dim=self.rope_dim, offset=first, scale=self.ratio
                 )
                 k = fake_quant_fp4(k, block_size=32)
-                cache.index_k = _append(cache.index_k, k)
+                cache.append_index_k(k)
         shared["compress_kv"] = cache.compress_kv
         if self.is_index_source:
             shared["index_k"] = cache.index_k
@@ -1968,7 +2105,23 @@ class Router(nn.Module):
         self.route_scale = args.routed_scaling_factor
 
     def route(self, x: mx.array) -> tuple[mx.array, mx.array]:
-        logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        fast = router_bf16_topk_fast(
+            x,
+            self.weight,
+            self.e_score_correction_bias,
+            score_func=self.score_func,
+            gate_temp=self.gate_temp,
+            top_k=self.top_k,
+            norm_topk_prob=self.norm_topk_prob,
+            route_scale=self.route_scale,
+        )
+        if fast is not None:
+            return fast
+        # Large prefill fallback: avoid casting [E, H] BF16 weights to FP32 every layer
+        if self.weight.dtype == mx.bfloat16:
+            logits = (x.astype(mx.bfloat16) @ self.weight.T).astype(mx.float32)
+        else:
+            logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
         logits = logits / self.gate_temp
         if self.score_func == "sigmoid":
             scores = mx.sigmoid(logits)
@@ -2018,7 +2171,7 @@ class MoE(nn.Module):
         shape = x.shape
         flat = x.reshape(-1, self.dim)
         indices, weights = self.gate.route(flat)
-        routed = self.experts(flat, indices, weights)
+        routed_raw = self.experts.switch_mlp(flat, indices)
         shared_out: mx.array | None = None
         if flat.shape[0] == 512 and x.dtype == mx.bfloat16:
             if self._ane_shared is None:
@@ -2028,11 +2181,21 @@ class MoE(nn.Module):
             if self._ane_shared.maybe_prepare():
                 x_f16_t = flat.T.astype(mx.float16)
                 mx.eval(x_f16_t)
-                mx.async_eval(routed)
-                shared_out = self._ane_shared.execute_from_f16_t(x_f16_t, mx.float32)
+                mx.async_eval(routed_raw)
+                shared_out = self._ane_shared.execute_from_f16_t(x_f16_t, x.dtype)
         if shared_out is None:
-            shared_out = self.shared_experts(flat).astype(mx.float32)
-        out = (routed + shared_out).astype(x.dtype)
+            shared_out = self.shared_experts(flat)
+        fused = moe_weighted_sum_add_shared_fast(
+            routed_raw, weights, shared_out.astype(routed_raw.dtype)
+        )
+        if fused is not None:
+            out = fused.astype(x.dtype)
+        else:
+            routed = mx.sum(
+                routed_raw.astype(mx.float32) * weights[..., None].astype(mx.float32),
+                axis=1,
+            )
+            out = (routed + shared_out.astype(mx.float32)).astype(x.dtype)
         if self.sharding_group is not None:
             out = mx.distributed.all_sum(out, group=self.sharding_group)
         return mx.reshape(out, shape)
@@ -2071,14 +2234,14 @@ class DecoderLayer(nn.Module):
             streams = self.engram(streams, inputs, cache)
         # The mix a sublayer computes is used by the next one.
         attn_pre, attn_post, attn_comb = self.attn_hc.mixes(streams)
-        h = self.input_layernorm(_collapse(streams, pre_mix))
+        h = _collapse_norm(streams, pre_mix, self.input_layernorm)
         h = self.self_attn(
             h, start_pos=start_pos, window_idx=window_idx, cache=cache, shared=shared
         )
         streams = _expand(h, streams, attn_post, attn_comb)
 
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc.mixes(streams)
-        h = self.mlp(self.post_attention_layernorm(_collapse(streams, attn_pre)))
+        h = self.mlp(_collapse_norm(streams, attn_pre, self.post_attention_layernorm))
         streams = _expand(h, streams, ffn_post, ffn_comb)
         return streams, ffn_pre
 
@@ -3086,3 +3249,16 @@ class Model(nn.Module):
             return not any(part in key for part in keep)
 
         return predicate
+
+    def close(self) -> None:
+        """Release sharded Engram GPU buffers, host file descriptors, and DSpark drafter."""
+        for layer in self.layers:
+            if layer.engram is not None:
+                layer.engram.close()
+        drafter = getattr(self, "_dspark_drafter", None)
+        if drafter is not None:
+            self._dspark_drafter = None
+        self.lm_head_shard = None
+        self._lm_head_group = None
+        self._lm_head_valid_mask = None
+        mx.clear_cache()

@@ -40,7 +40,7 @@ if [ -f "$MEGA_SRC/build.sh" ]; then
   BUNDLE_DIR="$("$PYTHON_BIN" -c 'import exo.worker.engines.mlx.models.deepseek_v41 as m, pathlib; print(pathlib.Path(m.__file__).resolve().parent / "native_lib")' 2>/dev/null || echo "$REPO_ROOT/src/exo/worker/engines/mlx/models/deepseek_v41/native_lib")"
   mkdir -p "$BUNDLE_DIR"
 
-  for artifact in libdsv41_megakernel.dylib dsv41_megakernel.metallib dsv41_bench_ceiling dsv41_server; do
+  for artifact in libdsv41_megakernel.dylib dsv41_megakernel.metallib dsv41_megakernel.metal dsv41_bench_ceiling dsv41_server; do
     if [ -f "$BUILD_OUT/megakernel/$artifact" ]; then
       cp "$BUILD_OUT/megakernel/$artifact" "$BUNDLE_DIR/$artifact.new"
       if [[ "$artifact" == *.dylib || "$artifact" == "dsv41_bench_ceiling" || "$artifact" == "dsv41_server" ]]; then

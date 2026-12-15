@@ -249,5 +249,5 @@ markers = [
   "cluster: starts real exo nodes on this machine with exo.testkit (deselected by default; run with -m 'cluster and not slow')",
 ]
 env = ["EXO_TESTS=1"]
-addopts = "-m 'not slow and not cluster' --ignore=tests --ignore=tmp"
+addopts = "-m 'not slow and not cluster' --ignore=tests"
 filterwarnings = ["ignore:builtin type Swig:DeprecationWarning"]

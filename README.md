@@ -38,31 +38,15 @@ exo includes a built-in dashboard for managing your cluster and chatting with mo
 </p>
 <p align="center"><em>4 × 512GB M3 Ultra Mac Studio running DeepSeek v3.1 (8-bit) and Kimi-K2-Thinking (4-bit)</em></p>
 
-## Benchmarks
+## Native Acceleration Stack
 
-<details>
-  <summary>Qwen3-235B (8-bit) on 4 × M3 Ultra Mac Studio with Tensor Parallel RDMA</summary>
-  <img src="docs/benchmarks/jeffgeerling/mac-studio-cluster-ai-full-1-qwen3-235b.jpeg" alt="Benchmark - Qwen3-235B (8-bit) on 4 × M3 Ultra Mac Studio with Tensor Parallel RDMA" width="80%" />
-  <p>
-    <strong>Source:</strong> <a href="https://www.jeffgeerling.com/blog/2025/15-tb-vram-on-mac-studio-rdma-over-thunderbolt-5">Jeff Geerling: 15 TB VRAM on Mac Studio – RDMA over Thunderbolt 5</a>
-  </p>
-</details>
+This fork bundles all native inference and RDMA acceleration libraries directly inside EXO:
 
-<details>
-  <summary>DeepSeek v3.1 671B (8-bit) on 4 × M3 Ultra Mac Studio with Tensor Parallel RDMA</summary>
-  <img src="docs/benchmarks/jeffgeerling/mac-studio-cluster-ai-full-2-deepseek-3.1-671b.jpeg" alt="Benchmark - DeepSeek v3.1 671B (8-bit) on 4 × M3 Ultra Mac Studio with Tensor Parallel RDMA" width="80%" />
-  <p>
-    <strong>Source:</strong> <a href="https://www.jeffgeerling.com/blog/2025/15-tb-vram-on-mac-studio-rdma-over-thunderbolt-5">Jeff Geerling: 15 TB VRAM on Mac Studio – RDMA over Thunderbolt 5</a>
-  </p>
-</details>
+- **JACCL-Fast TB5 RDMA (`native/jaccl-fast`)**: custom C++20 RDMA-over-Thunderbolt-5 collective backend with NEON BF16 reduction and spin-poll completion.
+- **DeepSeek-V4.1-Flash Metal Megakernel (`native/dsv41-megakernel`)**: 24 custom Metal 3.2/4.0 shaders + pure C++20 runtime with dual-slice overlapped RDMA.
+- **Fused MLX Metal Kernels (`src/exo/worker/engines/mlx/kernels/fp8_fast.py`)**: custom Metal kernels for FP8 linear projections, mHC Sinkhorn + collapse-RMSNorm + expand, BF16 MoE router Top-K, clamped SwiGLU, and MoE weighted sum + shared expert fusion.
 
-<details>
-  <summary>Kimi K2 Thinking (native 4-bit) on 4 × M3 Ultra Mac Studio with Tensor Parallel RDMA</summary>
-  <img src="docs/benchmarks/jeffgeerling/mac-studio-cluster-ai-full-3-kimi-k2-thinking.jpeg" alt="Benchmark - Kimi K2 Thinking (native 4-bit) on 4 × M3 Ultra Mac Studio with Tensor Parallel RDMA" width="80%" />
-  <p>
-    <strong>Source:</strong> <a href="https://www.jeffgeerling.com/blog/2025/15-tb-vram-on-mac-studio-rdma-over-thunderbolt-5">Jeff Geerling: 15 TB VRAM on Mac Studio – RDMA over Thunderbolt 5</a>
-  </p>
-</details>
+Run `bash scripts/install_jaccl_fast.sh` to build, codesign, and bundle all native binaries into the active EXO installation.
 
 ---
 
