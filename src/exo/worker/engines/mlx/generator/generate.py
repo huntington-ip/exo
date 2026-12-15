@@ -2,6 +2,9 @@ import contextlib
 import functools
 import math
 import os
+import resource
+import struct
+import sys
 import time
 import uuid
 from typing import Callable, Generator, cast, get_args
@@ -452,12 +455,17 @@ def warmup_inference(
 
     logger.info(f"warmed up by generating {tokens_generated} tokens")
     if group is not None:
-        gathered = mx.distributed.all_gather(
-            mx.array([check_for_cancel_every]), group=group
-        )
-        # On the CPU before the GPU max (see PipelineLastLayer)
-        mx.eval(gathered)
-        check_for_cancel_every = int(mx.max(gathered).item())
+        if hasattr(group, "all_gather_bytes"):
+            world_size = int(group.size())
+            raw = group.all_gather_bytes(struct.pack("<i", int(check_for_cancel_every)))  # type: ignore[attr-defined]
+            check_for_cancel_every = max(struct.unpack(f"<{world_size}i", raw))
+        else:
+            gathered = mx.distributed.all_gather(
+                mx.array([check_for_cancel_every]), group=group
+            )
+            # On the CPU before the GPU max (see PipelineLastLayer)
+            mx.eval(gathered)
+            check_for_cancel_every = int(mx.max(gathered).item())
 
     logger.info(
         f"runner checking for cancellation every {check_for_cancel_every} tokens"
@@ -579,6 +587,157 @@ def mlx_generate(
     media_regions: list[MediaRegion] = vision.media_regions if vision else []
     # Before any work on a request the model can't take (and any collective)
     check_context_length(len(all_prompt_tokens), task.max_output_tokens, context_length)
+
+    native_engine = getattr(model, "_native_v41_engine", None)
+    if native_engine is not None and vision is None:
+        is_bench = task.bench
+        stop_sequences: list[str] = (
+            ([task.stop] if isinstance(task.stop, str) else task.stop)
+            if task.stop is not None
+            else []
+        )
+        max_stop_len = max((len(s) for s in stop_sequences), default=0)
+        default_max_tokens = (
+            max(1, context_length - len(all_prompt_tokens))
+            if context_length > 0
+            else MAX_TOKENS
+        )
+        max_tokens = task.max_output_tokens or default_max_tokens
+        temp = task.temperature if task.temperature is not None else 0.7
+        top_p_val = task.top_p if task.top_p is not None else 1.0
+        min_p_val = task.min_p if task.min_p is not None else 0.05
+        top_k_val = task.top_k if task.top_k is not None else 0
+        eos_ids = [] if is_bench else list(eos_ids_from_tokenizer(tokenizer))
+        prompt_list = cast(list[int], all_prompt_tokens.tolist())
+
+        mx_barrier(group)
+        t_submit = time.perf_counter()
+        if on_prefill_progress is not None:
+            on_prefill_progress(0, len(prompt_list))
+        req_id = 1
+        native_engine.submit(
+            request_id=req_id,
+            prompt_tokens=prompt_list,
+            max_new_tokens=max_tokens,
+            temperature=temp,
+            top_p=top_p_val,
+            min_p=min_p_val,
+            top_k=top_k_val,
+            seed=seed,
+            eos_tokens=eos_ids,
+        )
+
+        detokenizer = tokenizer.detokenizer
+        detokenizer.reset()
+        accumulated_text = ""
+        completion_tokens = 0
+        first_tok_time: float | None = None
+        last_tok_time: float | None = None
+        prefill_tps = 0.0
+        slot_finished = False
+        try:
+            while not slot_finished:
+                emitted = native_engine.step_batch()
+                if not emitted:
+                    if distributed_prompt_progress_callback is not None:
+                        distributed_prompt_progress_callback()
+                    continue
+                for ev in emitted:
+                    if int(ev.request_id) != req_id:
+                        continue
+                    now = time.perf_counter()
+                    if first_tok_time is None:
+                        first_tok_time = now
+                        prefill_tps = len(prompt_list) / max(now - t_submit, 1e-6)
+                        if on_prefill_progress is not None:
+                            on_prefill_progress(len(prompt_list), len(prompt_list))
+                    last_tok_time = now
+
+                    finish_reason: FinishReason | None = None
+                    if ev.is_finished == 1 or ev.is_finished == 3:
+                        finish_reason = "stop"
+                    elif ev.is_finished == 2:
+                        finish_reason = "length"
+
+                    if finish_reason != "stop":
+                        detokenizer.add_token(ev.token_id)
+                    if finish_reason is not None:
+                        detokenizer.finalize()
+                    text = detokenizer.last_segment
+                    completion_tokens += 1
+                    accumulated_text += text
+
+                    custom_stop_hit = False
+                    if stop_sequences:
+                        for stop_seq in stop_sequences:
+                            if stop_seq in accumulated_text:
+                                stop_index = accumulated_text.find(stop_seq)
+                                text_before_stop = accumulated_text[:stop_index]
+                                chunk_start = len(accumulated_text) - len(text)
+                                text = text_before_stop[chunk_start:]
+                                finish_reason = "stop"
+                                custom_stop_hit = True
+                                break
+
+                    is_done = finish_reason is not None
+                    if custom_stop_hit and ev.is_finished == 0:
+                        native_engine.cancel(req_id)
+
+                    stats: GenerationStats | None = None
+                    usage: Usage | None = None
+                    if is_done:
+                        gen_tps = (
+                            (completion_tokens - 1) / (last_tok_time - first_tok_time)
+                            if completion_tokens > 1
+                            and first_tok_time is not None
+                            and last_tok_time > first_tok_time
+                            else 0.0
+                        )
+                        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                        peak_gb = (
+                            rss / 1e9 if sys.platform == "darwin" else (rss * 1024.0) / 1e9
+                        )
+                        stats = GenerationStats(
+                            prompt_tps=float(prefill_tps),
+                            generation_tps=float(gen_tps),
+                            prompt_tokens=len(prompt_list),
+                            generation_tokens=completion_tokens,
+                            peak_memory_usage=Memory.from_gb(peak_gb),
+                        )
+                        usage = Usage(
+                            prompt_tokens=len(prompt_list),
+                            completion_tokens=completion_tokens,
+                            total_tokens=len(prompt_list) + completion_tokens,
+                            prompt_tokens_details=PromptTokensDetails(cached_tokens=0),
+                            completion_tokens_details=CompletionTokensDetails(
+                                reasoning_tokens=0
+                            ),
+                        )
+
+                    if on_generation_token is not None:
+                        on_generation_token()
+
+                    yield GenerationResponse(
+                        text=text,
+                        token=ev.token_id,
+                        logprob=None,
+                        top_logprobs=None,
+                        finish_reason=finish_reason,
+                        stats=stats,
+                        usage=usage,
+                    )
+
+                    if is_done:
+                        slot_finished = True
+                        break
+                    if max_stop_len > 0 and len(accumulated_text) > max_stop_len:
+                        accumulated_text = accumulated_text[-max_stop_len:]
+        finally:
+            if not slot_finished:
+                with contextlib.suppress(Exception):
+                    native_engine.cancel(req_id)
+        mx_barrier(group)
+        return
 
     # Do not use the prefix cache if we are trying to do benchmarks.
     is_bench = task.bench

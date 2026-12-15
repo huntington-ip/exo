@@ -179,7 +179,8 @@ bool load_mxfp8_sliced(
   const uint32_t cb_cnt = (c_cnt + 31u) / 32u;
   const uint32_t kb_full = (K_full + 31u) / 32u;
   out_q = alloc_shared(dev, size_t(r_cnt) * c_cnt, gpu_bytes);
-  out_s = alloc_shared(dev, size_t(rb_cnt) * cb_cnt, gpu_bytes);
+  // Store exact per-row UE8M0 scales [r_cnt, cb_cnt] (matches MLX _repack for both 1x32 and 32x32!)
+  out_s = alloc_shared(dev, size_t(r_cnt) * cb_cnt, gpu_bytes);
   auto* dst_q = static_cast<uint8_t*>([out_q contents]);
   auto* dst_s = static_cast<uint8_t*>([out_s contents]);
 
@@ -190,17 +191,16 @@ bool load_mxfp8_sliced(
     const uint8_t* s_data = s ? shards.ptr_for(*s) : nullptr;
     if (s && s_data) {
       const bool per_row_scale = (!s->shape.empty() && s->shape[0] == M_full);
-      const uint32_t rb0 = r0 / 32u;
       const uint32_t cb0 = c0 / 32u;
-      for (uint32_t rb = 0; rb < rb_cnt; ++rb) {
-        const size_t src_row = per_row_scale ? size_t(r0 + rb * 32u) : size_t(rb0 + rb);
+      for (uint32_t r = 0; r < r_cnt; ++r) {
+        const size_t src_row = per_row_scale ? size_t(r0 + r) : size_t((r0 + r) / 32u);
         for (uint32_t cb = 0; cb < cb_cnt; ++cb) {
-          dst_s[size_t(rb) * cb_cnt + cb] =
+          dst_s[size_t(r) * cb_cnt + cb] =
               scale_elem_to_ue8m0(s_data, s->dtype, src_row * kb_full + cb0 + cb);
         }
       }
     } else {
-      std::memset(dst_s, 127, size_t(rb_cnt) * cb_cnt);
+      std::memset(dst_s, 127, size_t(r_cnt) * cb_cnt);
     }
     return true;
   }
@@ -209,7 +209,11 @@ bool load_mxfp8_sliced(
   for (uint32_t r = 0; r < r_cnt; ++r) {
     copy_to_f32(w_data, w->dtype, size_t(r0 + r) * K_full + c0, c_cnt, slice_f32.data() + size_t(r) * c_cnt);
   }
-  quant::quantize_mxfp8_32x32(slice_f32.data(), r_cnt, c_cnt, dst_q, dst_s);
+  std::vector<uint8_t> tile_s(size_t(rb_cnt) * cb_cnt);
+  quant::quantize_mxfp8_32x32(slice_f32.data(), r_cnt, c_cnt, dst_q, tile_s.data());
+  for (uint32_t r = 0; r < r_cnt; ++r) {
+    std::memcpy(dst_s + size_t(r) * cb_cnt, tile_s.data() + size_t(r / 32u) * cb_cnt, cb_cnt);
+  }
   return true;
 }
 
@@ -329,7 +333,7 @@ bool load_one_transformer_layer(
     gd.weight_col_stride = static_cast<uint32_t>(total_oa_s_bytes);
     const uint32_t k_g = gd.local_head_count * D;
     total_oa_q_bytes += size_t(cfg.o_lora_rank) * k_g;
-    total_oa_s_bytes += size_t((cfg.o_lora_rank + 31u) / 32u) * ((k_g + 31u) / 32u);
+    total_oa_s_bytes += size_t(cfg.o_lora_rank) * ((k_g + 31u) / 32u);
     gdescs.push_back(gd);
   }
   lw.oa_gdesc = alloc_shared(device, gdescs.size() * sizeof(OaGroupDescHost), local_bytes);
@@ -359,18 +363,20 @@ bool load_one_transformer_layer(
                         w_ptr + src_row * full_k_g + c0_g, k_g);
           }
           if (tv_oa_s && s_ptr) {
-            const bool per_row = (!tv_oa_s->shape.empty() && tv_oa_s->shape[0] == cfg.o_groups * cfg.o_lora_rank);
-            for (uint32_t rb = 0; rb < rb_o; ++rb) {
-              const size_t src_rb = per_row
-                  ? (size_t(g) * cfg.o_lora_rank + rb * 32u)
-                  : (size_t(g) * rb_o + rb);
+            const bool per_row = (tv_oa_s->shape.size() == 3)
+                ? (tv_oa_s->shape[1] == cfg.o_lora_rank)
+                : (!tv_oa_s->shape.empty() && tv_oa_s->shape[0] == cfg.o_groups * cfg.o_lora_rank);
+            for (uint32_t r = 0; r < cfg.o_lora_rank; ++r) {
+              const size_t src_r = per_row
+                  ? (size_t(g) * cfg.o_lora_rank + r)
+                  : (size_t(g) * rb_o + (r / 32u));
               for (uint32_t cb = 0; cb < kb_g; ++cb) {
-                dst_s[gd.weight_col_stride + size_t(rb) * kb_g + cb] =
-                    scale_elem_to_ue8m0(s_ptr, tv_oa_s->dtype, src_rb * full_kb_g + (c0_g / 32u) + cb);
+                dst_s[gd.weight_col_stride + size_t(r) * kb_g + cb] =
+                    scale_elem_to_ue8m0(s_ptr, tv_oa_s->dtype, src_r * full_kb_g + (c0_g / 32u) + cb);
               }
             }
           } else {
-            std::memset(dst_s + gd.weight_col_stride, 127, size_t(rb_o) * kb_g);
+            std::memset(dst_s + gd.weight_col_stride, 127, size_t(cfg.o_lora_rank) * kb_g);
           }
         } else {
           std::vector<float> tmp(size_t(cfg.o_lora_rank) * k_g);
@@ -378,8 +384,13 @@ bool load_one_transformer_layer(
             const size_t src_row = size_t(g) * cfg.o_lora_rank + r;
             copy_to_f32(w_ptr, tv_oa_w->dtype, src_row * full_k_g + c0_g, k_g, tmp.data() + size_t(r) * k_g);
           }
+          std::vector<uint8_t> tile_s(size_t(rb_o) * kb_g);
           quant::quantize_mxfp8_32x32(tmp.data(), cfg.o_lora_rank, k_g,
-                                      dst_q + gd.weight_row_offset, dst_s + gd.weight_col_stride);
+                                      dst_q + gd.weight_row_offset, tile_s.data());
+          for (uint32_t r = 0; r < cfg.o_lora_rank; ++r) {
+            std::memcpy(dst_s + gd.weight_col_stride + size_t(r) * kb_g,
+                        tile_s.data() + size_t(r / 32u) * kb_g, kb_g);
+          }
         }
       }
     }

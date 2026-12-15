@@ -37,6 +37,7 @@ typedef struct dsv41_engine_options {
   const char* metallib_path;         // Optional precompiled dsv41_megakernel.metallib path
   const char* coordinator_addr;      // JACCL coordinator IP:port (for world_size > 1)
   const char* ibv_devices_json;      // JACCL IB devices matrix JSON (for world_size > 1)
+  uint32_t lockstep_all_ranks;       // 0=standalone (ranks 1..N run worker_loop), 1=EXO lockstep (all ranks call step_batch)
 } dsv41_engine_options_t;
 
 typedef struct dsv41_slot_request {
@@ -160,6 +161,19 @@ int32_t dsv41_slot_reset(dsv41_engine_t* engine, uint32_t slot_id);
 // and exits cleanly when Rank 0 broadcasts shutdown.
 int32_t dsv41_worker_loop(dsv41_engine_t* engine);
 void dsv41_engine_request_shutdown(dsv41_engine_t* engine);
+
+// Lightweight control-plane collectives over the engine's single TB5 RDMA transport
+// (eliminates duplicate jaccl::Group / QP exhaustion when running inside EXO).
+int32_t dsv41_engine_all_gather_bytes(
+    dsv41_engine_t* engine,
+    const void* send_buf,
+    void* recv_buf,
+    uint32_t bytes_per_rank);
+int32_t dsv41_engine_all_sum_i32(
+    dsv41_engine_t* engine,
+    int32_t local_val,
+    int32_t* out_sum);
+int32_t dsv41_engine_barrier(dsv41_engine_t* engine);
 
 #ifdef __cplusplus
 }  // extern "C"

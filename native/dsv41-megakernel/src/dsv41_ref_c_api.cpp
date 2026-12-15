@@ -305,4 +305,28 @@ void dsv41_engine_request_shutdown(dsv41_engine_t* engine) {
   (void)engine;
 }
 
+int32_t dsv41_engine_all_gather_bytes(
+    dsv41_engine_t* engine,
+    const void* send_buf,
+    void* recv_buf,
+    uint32_t bytes_per_rank) {
+  if (!engine || !send_buf || !recv_buf || bytes_per_rank == 0) return -22;
+  if (send_buf != recv_buf) std::memcpy(recv_buf, send_buf, bytes_per_rank);
+  return 0;
+}
+
+int32_t dsv41_engine_all_sum_i32(
+    dsv41_engine_t* engine,
+    int32_t local_val,
+    int32_t* out_sum) {
+  if (!engine || !out_sum) return -22;
+  *out_sum = local_val;
+  return 0;
+}
+
+int32_t dsv41_engine_barrier(dsv41_engine_t* engine) {
+  if (!engine) return -22;
+  return 0;
+}
+
 }  // extern "C"

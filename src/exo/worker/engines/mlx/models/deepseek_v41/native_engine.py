@@ -151,6 +151,7 @@ class _EngineOptions(ctypes.Structure):
         ("metallib_path", ctypes.c_char_p),
         ("coordinator_addr", ctypes.c_char_p),
         ("ibv_devices_json", ctypes.c_char_p),
+        ("lockstep_all_ranks", ctypes.c_uint32),
     ]
 
 
@@ -318,6 +319,18 @@ def is_native_megakernel_available() -> bool:
     return lib_path is not None
 
 
+def is_deepseek_v41_checkpoint(model_dir: str | Path) -> bool:
+    """Fast config.json probe (zero weight loading) for DeepSeek-V4.1 checkpoints."""
+    cfg_path = Path(model_dir) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return raw.get("model_type") == "deepseek_v41"
+    except Exception:
+        return False
+
+
 def ensure_engram_hash_table(model_dir: str | Path) -> Path | None:
     """Write `<model_dir>/.dsv41_engram_hash_table.bin` matching model.py::NgramHasher bit-for-bit.
 
@@ -387,9 +400,14 @@ class DSV41NativeBatchEngine:
         persistent_tgs: int = 0,
         coordinator_addr: str = "",
         ibv_devices_json: str = "",
+        lockstep_all_ranks: bool = False,
         lib_path: str | Path | None = None,
         metallib_path: str | Path | None = None,
     ) -> None:
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
+        self.lockstep_all_ranks = bool(lockstep_all_ranks)
+        self.max_batch_slots = int(max_batch_slots)
         resolved_lib: Path | None
         resolved_ml: Path | None
         if lib_path is not None:
@@ -435,6 +453,7 @@ class DSV41NativeBatchEngine:
             metallib_path=str(resolved_ml).encode("utf-8") if resolved_ml else None,
             coordinator_addr=coordinator_addr.encode("utf-8") if coordinator_addr else None,
             ibv_devices_json=ibv_devices_json.encode("utf-8") if ibv_devices_json else None,
+            lockstep_all_ranks=1 if lockstep_all_ranks else 0,
         )
         err_buf = ctypes.create_string_buffer(512)
         handle = self._lib.dsv41_engine_create(ctypes.byref(opts), err_buf, len(err_buf))
@@ -493,6 +512,21 @@ class DSV41NativeBatchEngine:
         self._lib.dsv41_worker_loop.restype = ctypes.c_int32
         self._lib.dsv41_engine_request_shutdown.argtypes = [ctypes.c_void_p]
         self._lib.dsv41_engine_request_shutdown.restype = None
+        self._lib.dsv41_engine_all_gather_bytes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        self._lib.dsv41_engine_all_gather_bytes.restype = ctypes.c_int32
+        self._lib.dsv41_engine_all_sum_i32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        self._lib.dsv41_engine_all_sum_i32.restype = ctypes.c_int32
+        self._lib.dsv41_engine_barrier.argtypes = [ctypes.c_void_p]
+        self._lib.dsv41_engine_barrier.restype = ctypes.c_int32
 
     def set_engram_hasher(
         self,
@@ -575,6 +609,35 @@ class DSV41NativeBatchEngine:
     def request_shutdown(self) -> None:
         if self._handle:
             self._lib.dsv41_engine_request_shutdown(self._handle)
+
+    def all_gather_bytes(self, data: bytes) -> bytes:
+        if not self._handle:
+            raise RuntimeError("Engine already closed")
+        n = len(data)
+        if n == 0:
+            return b""
+        send_buf = ctypes.create_string_buffer(data, n)
+        recv_buf = ctypes.create_string_buffer(n * self.world_size)
+        rc = int(self._lib.dsv41_engine_all_gather_bytes(self._handle, send_buf, recv_buf, n))
+        if rc != 0:
+            raise RuntimeError(f"dsv41_engine_all_gather_bytes failed: {rc}")
+        return recv_buf.raw
+
+    def all_sum_i32(self, local_val: int) -> int:
+        if not self._handle:
+            raise RuntimeError("Engine already closed")
+        out = ctypes.c_int32(0)
+        rc = int(self._lib.dsv41_engine_all_sum_i32(self._handle, int(local_val), ctypes.byref(out)))
+        if rc != 0:
+            raise RuntimeError(f"dsv41_engine_all_sum_i32 failed: {rc}")
+        return int(out.value)
+
+    def barrier(self) -> None:
+        if not self._handle:
+            return
+        rc = int(self._lib.dsv41_engine_barrier(self._handle))
+        if rc != 0:
+            raise RuntimeError(f"dsv41_engine_barrier failed: {rc}")
 
     @property
     def backend_name(self) -> str:
@@ -696,3 +759,50 @@ class DSV41NativeBatchEngine:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+class NativeDistributedGroup:
+    """Drop-in control-plane group backed by DSV41NativeBatchEngine's single TB5 RDMA transport.
+
+    Avoids opening a duplicate MLX jaccl::Group on the same TB5 interfaces while satisfying
+    EXO's mx_any / mx_barrier / mx_all_gather_tasks and rank/size queries.
+    """
+
+    def __init__(self, engine: DSV41NativeBatchEngine) -> None:
+        self._engine = engine
+
+    def rank(self) -> int:
+        return self._engine.rank
+
+    def size(self) -> int:
+        return self._engine.world_size
+
+    def all_gather_bytes(self, data: bytes) -> bytes:
+        return self._engine.all_gather_bytes(data)
+
+    def all_sum_i32(self, local_val: int) -> int:
+        return self._engine.all_sum_i32(local_val)
+
+    def barrier(self) -> None:
+        self._engine.barrier()
+
+
+def build_native_v41_model_stub(engine: DSV41NativeBatchEngine) -> object:
+    """Return a zero-weight Model subclass shell so EXO parsers/registry see DeepSeek-V4.1
+    without allocating ~100 GB/rank of duplicate MLX weights."""
+    import mlx.nn as nn
+    from exo.worker.engines.mlx.models.deepseek_v41.model import Model as DeepSeekV41Model
+
+    class _NativeDeepSeekV41Model(DeepSeekV41Model):
+        def __init__(self, native_engine: DSV41NativeBatchEngine) -> None:
+            nn.Module.__init__(self)
+            self.model_type = "deepseek_v41"
+            self._native_v41_engine = native_engine
+
+        def close(self) -> None:
+            if getattr(self, "_native_v41_engine", None) is not None:
+                self._native_v41_engine.close()
+                self._native_v41_engine = None
+
+    return _NativeDeepSeekV41Model(engine)
+

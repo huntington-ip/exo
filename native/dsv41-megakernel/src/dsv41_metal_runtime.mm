@@ -2110,9 +2110,10 @@ std::vector<int32_t> metal_dspark_draft(void* ctx, uint32_t slot_id, int32_t anc
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 2u;
     pkt.num_rows = 1u;
-    pkt.dspark_block_len = prop_len;
-    pkt.dspark_slot_ids[0] = slot_id;
-    pkt.dspark_anchors[0] = anchor;
+    pkt.draft_num_slots = 1u;
+    pkt.draft_proposal_len = prop_len;
+    pkt.draft_slot_ids[0] = slot_id;
+    pkt.draft_anchors[0] = anchor;
     eng->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
   auto res = run_metal_dspark_draft_batched(eng, &slot_id, &anchor, 1u, prop_len);
@@ -2507,10 +2508,11 @@ int32_t dsv41_slot_reset(dsv41_engine_t* engine, uint32_t slot_id) {
   if (!engine || slot_id >= 8u) return -22;
   std::lock_guard<std::mutex> lk(engine->mtx);
   engine->slots[slot_id].reset();
-  if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
+  if (engine->plan.world_size > 1 && engine->plan.rank == 0 && engine->opts.lockstep_all_ranks == 0) {
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 3u;
     pkt.num_rows = 1u;
+    pkt.reset_slot_id = slot_id;
     pkt.slot_ids[0] = slot_id;
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
@@ -2530,11 +2532,11 @@ int32_t dsv41_engine_forward_step(
   std::lock_guard<std::mutex> lk(engine->mtx);
 
   const uint32_t S = std::min<uint32_t>(num_rows, engine->max_rows_per_step);
-  if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
+  if (engine->plan.world_size > 1 && engine->plan.rank == 0 && engine->opts.lockstep_all_ranks == 0) {
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 1u;
     pkt.num_rows = S;
-    pkt.dspark_block_len = (out_logits != nullptr) ? 1u : 0u;  // 1 => lockstep full-logits all_gather
+    pkt.flags = (out_logits != nullptr) ? 1u : 0u;  // bit0 => lockstep full-logits all_gather
     for (uint32_t i = 0; i < S; ++i) {
       pkt.tokens[i] = tokens[i];
       pkt.slot_ids[i] = slot_ids[i];
@@ -2561,16 +2563,31 @@ int32_t dsv41_engine_forward_step(
 int32_t dsv41_slot_submit(dsv41_engine_t* engine, const dsv41_slot_request_t* req) {
   if (!engine || !req) return -22;
   std::lock_guard<std::mutex> lk(engine->mtx);
+  if (engine->opts.lockstep_all_ranks != 0 && engine->plan.world_size > 1 && engine->plan.rank != 0) {
+    // EXO lockstep mode: Rank 0 allocates slot_id and broadcasts cmd=3 to all workers
+    dsv41::StepControlPacket pkt{};
+    engine->transport->broadcast(&pkt, sizeof(pkt), 0);
+    if (pkt.magic != 0xD541C0DEu || pkt.cmd != 3u) return -5;
+    const int32_t sid = static_cast<int32_t>(pkt.flags);
+    if (sid >= 0 && sid < 8) {
+      engine->slots[static_cast<size_t>(sid)].reset();
+    }
+    return sid;
+  }
+
   const int32_t sid = engine->scheduler->submit(*req);
   if (sid >= 0 && sid < 8) {
     engine->slots[static_cast<size_t>(sid)].reset();
-    if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
-      dsv41::StepControlPacket pkt{};
-      pkt.cmd = 3u;
-      pkt.num_rows = 1u;
-      pkt.slot_ids[0] = static_cast<uint32_t>(sid);
-      engine->transport->broadcast(&pkt, sizeof(pkt), 0);
-    }
+  }
+  if (engine->plan.world_size > 1 && engine->plan.rank == 0 &&
+      (engine->opts.lockstep_all_ranks != 0 || (sid >= 0 && sid < 8))) {
+    dsv41::StepControlPacket pkt{};
+    pkt.cmd = 3u;
+    pkt.num_rows = 1u;
+    pkt.reset_slot_id = (sid >= 0) ? static_cast<uint32_t>(sid) : 0u;
+    pkt.slot_ids[0] = pkt.reset_slot_id;
+    pkt.flags = static_cast<uint32_t>(sid);
+    engine->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
   return sid;
 }
@@ -2578,6 +2595,9 @@ int32_t dsv41_slot_submit(dsv41_engine_t* engine, const dsv41_slot_request_t* re
 int32_t dsv41_slot_cancel(dsv41_engine_t* engine, uint64_t request_id) {
   if (!engine) return -22;
   std::lock_guard<std::mutex> lk(engine->mtx);
+  if (engine->opts.lockstep_all_ranks != 0 && engine->plan.world_size > 1 && engine->plan.rank != 0) {
+    return 0;
+  }
   return engine->scheduler->cancel(request_id);
 }
 
@@ -2588,9 +2608,63 @@ int32_t dsv41_step_batch(
   if (!engine) return -22;
   std::lock_guard<std::mutex> lk(engine->mtx);
 
+  // EXO lockstep worker path (Ranks 1..N when lockstep_all_ranks == 1):
+  // Participate in exact Rank 0 DSpark (cmd=2) + Forward (cmd=1) + Commit/Emit (cmd=5) round!
+  if (engine->opts.lockstep_all_ranks != 0 && engine->plan.world_size > 1 && engine->plan.rank != 0) {
+    const uint32_t H3 = 3u * engine->cfg.hidden_size;
+    while (!engine->shutdown_requested.load(std::memory_order_acquire)) {
+      dsv41::StepControlPacket pkt{};
+      engine->transport->broadcast(&pkt, sizeof(pkt), 0);
+      if (pkt.magic != 0xD541C0DEu) return -5;
+      if (pkt.cmd == 4u || pkt.cmd == 6u) {
+        return 0;
+      }
+      if (pkt.cmd == 2u && pkt.num_rows > 0u) {
+        const uint32_t B = std::min<uint32_t>(pkt.draft_num_slots ? pkt.draft_num_slots : pkt.num_rows, 8u);
+        const uint32_t prop_len = std::max<uint32_t>(1u, std::min<uint32_t>(pkt.draft_proposal_len, 8u));
+        run_metal_dspark_draft_batched(engine, pkt.draft_slot_ids, pkt.draft_anchors, B, prop_len);
+      } else if (pkt.cmd == 1u && pkt.num_rows > 0u) {
+        const uint32_t S = std::min<uint32_t>(pkt.num_rows, engine->max_rows_per_step);
+        std::vector<float> tmp_logits;
+        if (pkt.flags & 1u) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);
+        run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions, S,
+                                  (pkt.flags & 1u) ? tmp_logits.data() : nullptr, true);
+      } else if (pkt.cmd == 3u) {
+        const uint32_t sid = pkt.reset_slot_id & 7u;
+        engine->slots[sid].reset();
+      } else if (pkt.cmd == 5u) {
+        const uint32_t nr = std::min<uint32_t>(pkt.num_rollbacks, 8u);
+        for (uint32_t i = 0; i < nr; ++i) {
+          const uint32_t sid = pkt.rollback_slot_ids[i] & 7u;
+          engine->slots[sid].rollback_to(pkt.rollback_seq_lens[i]);
+          engine->slots[sid].commit_last_step_hiddens(pkt.draft_ctx_counts[i], H3);
+        }
+        const uint32_t n_emit = pkt.flags;
+        if (n_emit > 0u) {
+          std::vector<dsv41_emitted_token_t> recv_emit(n_emit);
+          engine->transport->broadcast(recv_emit.data(), n_emit * sizeof(dsv41_emitted_token_t), 0);
+          const uint32_t to_copy = std::min<uint32_t>(out_cap, n_emit);
+          if (out_tokens && to_copy > 0u) {
+            std::memcpy(out_tokens, recv_emit.data(), to_copy * sizeof(dsv41_emitted_token_t));
+          }
+          return static_cast<int32_t>(to_copy);
+        }
+        return 0;
+      }
+    }
+    return 0;
+  }
+
   const auto t0 = std::chrono::steady_clock::now();
   auto batch = engine->scheduler->plan_next_batch(engine->max_rows_per_step, &metal_dspark_draft, engine);
-  if (batch.empty()) return 0;
+  if (batch.empty()) {
+    if (engine->opts.lockstep_all_ranks != 0 && engine->plan.world_size > 1 && engine->plan.rank == 0) {
+      dsv41::StepControlPacket pkt{};
+      pkt.cmd = 6u;
+      engine->transport->broadcast(&pkt, sizeof(pkt), 0);
+    }
+    return 0;
+  }
 
   const uint32_t S = std::min<uint32_t>(static_cast<uint32_t>(batch.tokens.size()), engine->max_rows_per_step);
   std::vector<uint32_t> pos_ids(S, 0);
@@ -2603,12 +2677,18 @@ int32_t dsv41_step_batch(
   }
 
   // Check if any slot in this batch requests non-greedy sampling (temperature > 0)
+  // Note: final prefill chunk ALSO samples the very first output token if temperature > 0!
   bool need_sampling = false;
-  for (const auto& s : batch.slots) {
-    const auto* slot_ptr = engine->scheduler->slot(s.slot_id);
-    if (slot_ptr && slot_ptr->temperature > 1e-6f && !s.is_prefill) {
-      need_sampling = true;
-      break;
+  for (size_t bi = 0; bi < batch.active_slot_ids.size(); ++bi) {
+    const uint32_t sid = batch.active_slot_ids[bi];
+    const auto& slot_ref = engine->scheduler->slot(sid);
+    if (slot_ref.temperature > 1e-6f) {
+      const bool emits_this_step =
+          slot_ref.prefilled || (slot_ref.prefill_cursor + batch.row_counts[bi] >= slot_ref.prompt_len);
+      if (emits_this_step) {
+        need_sampling = true;
+        break;
+      }
     }
   }
 
@@ -2616,7 +2696,7 @@ int32_t dsv41_step_batch(
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 1u;
     pkt.num_rows = S;
-    pkt.dspark_block_len = need_sampling ? 1u : 0u;  // 1 => lockstep full-logits all_gather
+    pkt.flags = need_sampling ? 1u : 0u;  // bit0 => lockstep full-logits all_gather
     for (uint32_t i = 0; i < S; ++i) {
       pkt.tokens[i] = batch.tokens[i];
       pkt.slot_ids[i] = batch.slot_ids[i];
@@ -2631,20 +2711,37 @@ int32_t dsv41_step_batch(
       engine, batch.tokens.data(), batch.slot_ids.data(), pos_ids.data(), S,
       need_sampling ? full_logits.data() : nullptr, true);
 
-  // Apply temperature/top_p/min_p/top_k sampling for non-greedy decode slots
+  // Apply temperature/top_p/min_p/top_k sampling for non-greedy slots
   if (need_sampling) {
-    for (const auto& s : batch.slots) {
-      const auto* slot_ptr = engine->scheduler->slot(s.slot_id);
-      if (!slot_ptr || slot_ptr->temperature <= 1e-6f || s.is_prefill) continue;
-      for (uint32_t j = 0; j < s.num_rows; ++j) {
-        const uint32_t row = s.row_offset + j;
+    for (size_t bi = 0; bi < batch.active_slot_ids.size(); ++bi) {
+      const uint32_t sid = batch.active_slot_ids[bi];
+      const auto& slot_ref = engine->scheduler->slot(sid);
+      if (slot_ref.temperature <= 1e-6f) continue;
+      const uint32_t off = batch.row_offsets[bi];
+      const uint32_t cnt = batch.row_counts[bi];
+      if (!slot_ref.prefilled) {
+        if (slot_ref.prefill_cursor + cnt >= slot_ref.prompt_len && off + cnt > 0u) {
+          const uint32_t row = off + cnt - 1u;
+          res.argmax_tokens[row] = sample_from_logits(
+              full_logits.data() + size_t(row) * engine->cfg.vocab_size,
+              engine->cfg.vocab_size,
+              slot_ref.temperature,
+              slot_ref.top_p,
+              slot_ref.min_p,
+              slot_ref.top_k,
+              engine->rng);
+        }
+        continue;
+      }
+      for (uint32_t j = 0; j < cnt; ++j) {
+        const uint32_t row = off + j;
         res.argmax_tokens[row] = sample_from_logits(
             full_logits.data() + size_t(row) * engine->cfg.vocab_size,
             engine->cfg.vocab_size,
-            slot_ptr->temperature,
-            slot_ptr->top_p,
-            slot_ptr->min_p,
-            slot_ptr->top_k,
+            slot_ref.temperature,
+            slot_ref.top_p,
+            slot_ref.min_p,
+            slot_ref.top_k,
             engine->rng);
       }
     }
@@ -2662,8 +2759,8 @@ int32_t dsv41_step_batch(
 
   const uint32_t H3 = 3u * engine->cfg.hidden_size;
   std::vector<std::pair<uint32_t, uint32_t>> lockstep_updates;
-  for (const auto& s : batch.slots) {
-    const uint32_t sid = s.slot_id & 7u;
+  for (uint32_t raw_sid : batch.active_slot_ids) {
+    const uint32_t sid = raw_sid & 7u;
     const uint32_t new_pos = slot_new_pos[sid];
     const uint32_t kept = (new_pos >= slot_pre_pos[sid]) ? (new_pos - slot_pre_pos[sid]) : 0u;
     engine->slots[sid].rollback_to(new_pos);
@@ -2671,20 +2768,29 @@ int32_t dsv41_step_batch(
     lockstep_updates.emplace_back(sid, new_pos);
   }
 
-  // Broadcast exact post-step rollbacks & DSpark hidden commits to ranks 1..5!
-  if (engine->plan.world_size > 1 && engine->plan.rank == 0 && !lockstep_updates.empty()) {
+  const uint32_t to_write = std::min<uint32_t>(out_cap, static_cast<uint32_t>(outcome.emitted.size()));
+  for (uint32_t i = 0; i < to_write; ++i) {
+    if (out_tokens) out_tokens[i] = outcome.emitted[i];
+  }
+
+  // Broadcast exact post-step rollbacks, DSpark hidden commits, and (in lockstep mode) emitted tokens!
+  if (engine->plan.world_size > 1 && engine->plan.rank == 0 &&
+      (!lockstep_updates.empty() || engine->opts.lockstep_all_ranks != 0)) {
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 5u;
     pkt.num_rollbacks = static_cast<uint32_t>(std::min<size_t>(lockstep_updates.size(), 8u));
+    pkt.flags = (engine->opts.lockstep_all_ranks != 0) ? to_write : 0u;
     for (uint32_t i = 0; i < pkt.num_rollbacks; ++i) {
       const uint32_t sid = lockstep_updates[i].first;
       pkt.rollback_slot_ids[i] = sid;
-      pkt.rollback_new_pos[i] = lockstep_updates[i].second;
-      // Encode kept rows in dspark_anchors[i] so workers commit the exact same DSpark hidden rows!
-      pkt.dspark_anchors[i] = static_cast<int32_t>(
-          (lockstep_updates[i].second >= slot_pre_pos[sid]) ? (lockstep_updates[i].second - slot_pre_pos[sid]) : 0u);
+      pkt.rollback_seq_lens[i] = lockstep_updates[i].second;
+      pkt.draft_ctx_counts[i] =
+          (lockstep_updates[i].second >= slot_pre_pos[sid]) ? (lockstep_updates[i].second - slot_pre_pos[sid]) : 0u;
     }
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
+    if (engine->opts.lockstep_all_ranks != 0 && to_write > 0u) {
+      engine->transport->broadcast(outcome.emitted.data(), to_write * sizeof(dsv41_emitted_token_t), 0);
+    }
   }
 
   engine->total_steps += 1;
@@ -2695,10 +2801,6 @@ int32_t dsv41_step_batch(
   engine->dspark_accepted += outcome.dspark_accepted;
   engine->sum_step_ms += ms;
 
-  const uint32_t to_write = std::min<uint32_t>(out_cap, static_cast<uint32_t>(outcome.emitted.size()));
-  for (uint32_t i = 0; i < to_write; ++i) {
-    out_tokens[i] = outcome.emitted[i];
-  }
   return static_cast<int32_t>(to_write);
 }
 
@@ -2878,23 +2980,22 @@ int32_t dsv41_worker_loop(dsv41_engine_t* engine) {
     if (pkt.cmd == 1u && pkt.num_rows > 0u) {
       const uint32_t S = std::min<uint32_t>(pkt.num_rows, engine->max_rows_per_step);
       std::vector<float> tmp_logits;
-      if (pkt.dspark_block_len != 0u) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);
+      if (pkt.flags & 1u) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);
       run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions, S,
-                                pkt.dspark_block_len ? tmp_logits.data() : nullptr, true);
+                                (pkt.flags & 1u) ? tmp_logits.data() : nullptr, true);
     } else if (pkt.cmd == 2u && pkt.num_rows > 0u) {
-      const uint32_t B = std::min<uint32_t>(pkt.num_rows, 8u);
-      const uint32_t prop_len = std::max<uint32_t>(1u, std::min<uint32_t>(pkt.dspark_block_len, 8u));
-      run_metal_dspark_draft_batched(engine, pkt.dspark_slot_ids, pkt.dspark_anchors, B, prop_len);
+      const uint32_t B = std::min<uint32_t>(pkt.draft_num_slots ? pkt.draft_num_slots : pkt.num_rows, 8u);
+      const uint32_t prop_len = std::max<uint32_t>(1u, std::min<uint32_t>(pkt.draft_proposal_len, 8u));
+      run_metal_dspark_draft_batched(engine, pkt.draft_slot_ids, pkt.draft_anchors, B, prop_len);
     } else if (pkt.cmd == 3u) {
-      const uint32_t sid = pkt.slot_ids[0] & 7u;
+      const uint32_t sid = pkt.reset_slot_id & 7u;
       engine->slots[sid].reset();
     } else if (pkt.cmd == 5u) {
       const uint32_t nr = std::min<uint32_t>(pkt.num_rollbacks, 8u);
       for (uint32_t i = 0; i < nr; ++i) {
         const uint32_t sid = pkt.rollback_slot_ids[i] & 7u;
-        engine->slots[sid].rollback_to(pkt.rollback_new_pos[i]);
-        const uint32_t kept = static_cast<uint32_t>(std::max<int32_t>(0, pkt.dspark_anchors[i]));
-        engine->slots[sid].commit_last_step_hiddens(kept, H3);
+        engine->slots[sid].rollback_to(pkt.rollback_seq_lens[i]);
+        engine->slots[sid].commit_last_step_hiddens(pkt.draft_ctx_counts[i], H3);
       }
     }
   }
@@ -2904,11 +3005,52 @@ int32_t dsv41_worker_loop(dsv41_engine_t* engine) {
 void dsv41_engine_request_shutdown(dsv41_engine_t* engine) {
   if (!engine) return;
   const bool was = engine->shutdown_requested.exchange(true, std::memory_order_acq_rel);
-  if (!was && engine->plan.world_size > 1 && engine->plan.rank == 0 && engine->transport) {
+  if (!was && engine->opts.lockstep_all_ranks == 0 && engine->plan.world_size > 1 &&
+      engine->plan.rank == 0 && engine->transport) {
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 4u;
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
+}
+
+int32_t dsv41_engine_all_gather_bytes(
+    dsv41_engine_t* engine,
+    const void* send_buf,
+    void* recv_buf,
+    uint32_t bytes_per_rank) {
+  if (!engine || !send_buf || !recv_buf || bytes_per_rank == 0) return -22;
+  std::lock_guard<std::mutex> lk(engine->mtx);
+  if (engine->plan.world_size <= 1 || !engine->transport) {
+    if (send_buf != recv_buf) std::memcpy(recv_buf, send_buf, bytes_per_rank);
+    return 0;
+  }
+  engine->transport->all_gather(send_buf, recv_buf, bytes_per_rank);
+  return 0;
+}
+
+int32_t dsv41_engine_all_sum_i32(
+    dsv41_engine_t* engine,
+    int32_t local_val,
+    int32_t* out_sum) {
+  if (!engine || !out_sum) return -22;
+  std::lock_guard<std::mutex> lk(engine->mtx);
+  if (engine->plan.world_size <= 1 || !engine->transport) {
+    *out_sum = local_val;
+    return 0;
+  }
+  int32_t recv_val = 0;
+  engine->transport->all_sum(&local_val, &recv_val, 1u, dsv41::rdma::DType::INT32);
+  *out_sum = recv_val;
+  return 0;
+}
+
+int32_t dsv41_engine_barrier(dsv41_engine_t* engine) {
+  if (!engine) return -22;
+  std::lock_guard<std::mutex> lk(engine->mtx);
+  if (engine->plan.world_size > 1 && engine->transport) {
+    engine->transport->barrier();
+  }
+  return 0;
 }
 
 }  // extern "C"

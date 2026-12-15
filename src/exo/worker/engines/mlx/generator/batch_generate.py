@@ -1,9 +1,11 @@
 import contextlib
 import os
+import resource
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Callable, Literal, cast
+from typing import Any, Callable, Literal, cast
 
 import mlx.core as mx
 from mlx_lm.generate import (
@@ -82,6 +84,7 @@ class _EngineTask:
     matched_index: int | None
     detokenizer: StreamingDetokenizer
     on_generation_token: Callable[[], None] | None = None
+    on_prefill_progress: Callable[[int, int], None] | None = None
     generated_text_parts: list[str] = field(default_factory=list)
     potential_stop_sequence_text: str = ""
     completion_tokens: int = 0
@@ -103,18 +106,34 @@ class ExoBatchGenerator:
     # The longest context the model takes; 0 if unknown
     context_length: int = 0
 
-    _mlx_gen: MlxBatchGenerator = field(init=False)
+    _mlx_gen: MlxBatchGenerator | None = field(default=None, init=False)
     _active_tasks: dict[int, _EngineTask] = field(default_factory=dict, init=False)
+    _native_v41_engine: Any = field(default=None, init=False)
+    _owns_native_engine: bool = field(default=False, init=False)
+    _next_native_uid: int = field(default=1, init=False)
 
     def __post_init__(self) -> None:
+        self._step_count = 0
+        # Cancelled sequences left to finish at their next step
+        self._finishing: set[int] = set()
+        attached = getattr(self.model, "_native_v41_engine", None)
+        if attached is not None:
+            self._native_v41_engine = attached
+            self._owns_native_engine = False
+            self._mlx_gen = None
+            logger.info(
+                f"ExoBatchGenerator bound to model's native Metal megakernel "
+                f"({self._native_v41_engine.backend_name}, "
+                f"rank={self._native_v41_engine.rank}/{self._native_v41_engine.world_size}, "
+                f"slots={self._native_v41_engine.max_batch_slots})"
+            )
+            return
+
         self._mlx_gen = MlxBatchGenerator(
             model=self.model,
             stop_tokens=[[t] for t in eos_ids_from_tokenizer(self.tokenizer)],
             prefill_step_size=4096,
         )
-        self._step_count = 0
-        # Cancelled sequences left to finish at their next step
-        self._finishing: set[int] = set()
         self._native_v41_engine = None
         if (
             os.environ.get("EXO_NATIVE_MEGAKERNEL", "0") == "1"
@@ -135,9 +154,11 @@ class ExoBatchGenerator:
                         model_dir=model_dir,
                         rank=rank,
                         world_size=world,
-                        max_batch_slots=int(os.environ.get("EXO_MAX_BATCH_SLOTS", "4")),
+                        max_batch_slots=int(os.environ.get("EXO_MAX_BATCH_SLOTS", "8")),
                         sync_mode=DSV41_SYNC_OVERLAP_DUAL_SLICE,
+                        lockstep_all_ranks=(world > 1),
                     )
+                    self._owns_native_engine = True
                     logger.info(
                         f"ExoBatchGenerator attached native Metal megakernel "
                         f"({self._native_v41_engine.backend_name}, rank={rank}/{world})"
@@ -148,12 +169,210 @@ class ExoBatchGenerator:
 
     @property
     def has_work(self) -> bool:
+        if self._native_v41_engine is not None:
+            return bool(self._active_tasks)
+        assert self._mlx_gen is not None
         return (
             bool(self._active_tasks)
             or bool(self._mlx_gen._unprocessed_sequences)
             or len(self._mlx_gen._prompt_batch) > 0
             or len(self._mlx_gen._generation_batch) > 0
         )
+
+    @staticmethod
+    def _native_peak_memory_gb() -> float:
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return rss / 1e9 if sys.platform == "darwin" else (rss * 1024.0) / 1e9
+
+    def _native_submit(
+        self,
+        task_params: TextGenerationTaskParams,
+        prompt: str,
+        on_prefill_progress: Callable[[int, int], None] | None = None,
+        on_generation_token: Callable[[], None] | None = None,
+    ) -> int:
+        engine = self._native_v41_engine
+        assert engine is not None
+
+        all_prompt_tokens = encode_prompt(self.tokenizer, prompt)
+        if not keeps_think_tags(task_params, model_type_of(self.model)):
+            all_prompt_tokens = fix_unmatched_think_end_tokens(
+                all_prompt_tokens, self.tokenizer
+            )
+        check_context_length(
+            len(all_prompt_tokens), task_params.max_output_tokens, self.context_length
+        )
+
+        uid = self._next_native_uid
+        self._next_native_uid += 1
+
+        max_tokens = task_params.max_output_tokens or MAX_TOKENS
+        temp = task_params.temperature if task_params.temperature is not None else 0.7
+        top_p = task_params.top_p if task_params.top_p is not None else 1.0
+        min_p = task_params.min_p if task_params.min_p is not None else 0.05
+        top_k = task_params.top_k if task_params.top_k is not None else 0
+        seed = task_params.seed if task_params.seed is not None else 42
+        eos_ids = [] if task_params.bench else list(eos_ids_from_tokenizer(self.tokenizer))
+
+        prompt_list = cast(list[int], all_prompt_tokens.tolist())
+        if on_prefill_progress is not None:
+            on_prefill_progress(0, len(prompt_list))
+
+        engine.submit(
+            request_id=uid,
+            prompt_tokens=prompt_list,
+            max_new_tokens=max_tokens,
+            temperature=temp,
+            top_p=top_p,
+            min_p=min_p,
+            top_k=top_k,
+            seed=seed,
+            eos_tokens=eos_ids,
+        )
+
+        detokenizer = self.tokenizer.detokenizer
+        detokenizer.reset()
+        self._active_tasks[uid] = _EngineTask(
+            uid=uid,
+            task_params=task_params,
+            all_prompt_tokens=all_prompt_tokens,
+            prefix_hit_length=0,
+            matched_index=None,
+            detokenizer=detokenizer,
+            on_generation_token=on_generation_token,
+            on_prefill_progress=on_prefill_progress,
+            generation_start_time=time.perf_counter(),
+            prefill_tps=0.0,
+            prefix_cache_hit="none",
+        )
+        return uid
+
+    def _native_step(self) -> list[tuple[int, GenerationResponse]]:
+        engine = self._native_v41_engine
+        assert engine is not None
+        if not self._active_tasks:
+            return []
+
+        emitted = engine.step_batch()
+        results: list[tuple[int, GenerationResponse]] = []
+        finished_uids: set[int] = set()
+
+        for ev in emitted:
+            uid = int(ev.request_id)
+            if uid in finished_uids or uid not in self._active_tasks:
+                continue
+
+            state = self._active_tasks[uid]
+            now = time.perf_counter()
+            if state.first_gen_token_time is None:
+                state.first_gen_token_time = now
+                prefill_dt = max(now - state.generation_start_time, 1e-6)
+                state.prefill_tps = len(state.all_prompt_tokens) / prefill_dt
+                if state.on_prefill_progress is not None:
+                    state.on_prefill_progress(
+                        len(state.all_prompt_tokens), len(state.all_prompt_tokens)
+                    )
+            state.last_gen_token_time = now
+            if state.on_generation_token is not None:
+                state.on_generation_token()
+
+            finish_reason: FinishReason | None = None
+            if ev.is_finished == 1 or ev.is_finished == 3:
+                finish_reason = "stop"
+            elif ev.is_finished == 2:
+                finish_reason = "length"
+
+            if finish_reason != "stop":
+                state.detokenizer.add_token(ev.token_id)
+            if finish_reason is not None:
+                state.detokenizer.finalize()
+            text = state.detokenizer.last_segment
+            state.completion_tokens += 1
+            state.generated_text_parts.append(text)
+            state.potential_stop_sequence_text += text
+
+            task_params = state.task_params
+            stop_sequences = _stop_sequences(task_params)
+            max_stop_len = max((len(s) for s in stop_sequences), default=0)
+            custom_stop_hit = False
+
+            if stop_sequences:
+                for stop_seq in stop_sequences:
+                    if stop_seq in state.potential_stop_sequence_text:
+                        stop_index = state.potential_stop_sequence_text.find(stop_seq)
+                        text_before_stop = state.potential_stop_sequence_text[
+                            :stop_index
+                        ]
+                        chunk_start = len(state.potential_stop_sequence_text) - len(text)
+                        text = text_before_stop[chunk_start:]
+                        finish_reason = "stop"
+                        custom_stop_hit = True
+                        break
+
+            is_done = finish_reason is not None
+            if custom_stop_hit and ev.is_finished == 0:
+                engine.cancel(uid)
+
+            stats: GenerationStats | None = None
+            usage: Usage | None = None
+            if is_done:
+                if state.completion_tokens > 1 and state.first_gen_token_time is not None:
+                    gen_span = state.last_gen_token_time - state.first_gen_token_time
+                    generation_tps = (
+                        (state.completion_tokens - 1) / gen_span
+                        if gen_span > 0
+                        else 0.0
+                    )
+                else:
+                    generation_tps = 0.0
+
+                stats = GenerationStats(
+                    prompt_tps=state.prefill_tps,
+                    generation_tps=generation_tps,
+                    prompt_tokens=len(state.all_prompt_tokens),
+                    generation_tokens=state.completion_tokens,
+                    peak_memory_usage=Memory.from_gb(self._native_peak_memory_gb()),
+                    prefix_cache_hit="none",
+                )
+                total_prompt_tokens = len(state.all_prompt_tokens)
+                usage = Usage(
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=state.completion_tokens,
+                    total_tokens=total_prompt_tokens + state.completion_tokens,
+                    prompt_tokens_details=PromptTokensDetails(cached_tokens=0),
+                    completion_tokens_details=CompletionTokensDetails(
+                        reasoning_tokens=0
+                    ),
+                )
+
+            results.append(
+                (
+                    uid,
+                    GenerationResponse(
+                        text=text,
+                        token=ev.token_id,
+                        logprob=None,
+                        top_logprobs=None,
+                        finish_reason=finish_reason,
+                        stats=stats,
+                        usage=usage,
+                    ),
+                )
+            )
+
+            if is_done:
+                finished_uids.add(uid)
+                self._active_tasks.pop(uid, None)
+            elif (
+                max_stop_len > 0
+                and len(state.potential_stop_sequence_text) > max_stop_len
+            ):
+                state.potential_stop_sequence_text = state.potential_stop_sequence_text[
+                    -max_stop_len:
+                ]
+
+        self._step_count += 1
+        return results
 
     def submit(
         self,
@@ -163,6 +382,14 @@ class ExoBatchGenerator:
         distributed_prompt_progress_callback: Callable[[], None] | None = None,
         on_generation_token: Callable[[], None] | None = None,
     ) -> int:
+        if self._native_v41_engine is not None:
+            return self._native_submit(
+                task_params=task_params,
+                prompt=prompt,
+                on_prefill_progress=on_prefill_progress,
+                on_generation_token=on_generation_token,
+            )
+        assert self._mlx_gen is not None
         all_prompt_tokens = encode_prompt(self.tokenizer, prompt)
         if not keeps_think_tags(task_params, model_type_of(self.model)):
             all_prompt_tokens = fix_unmatched_think_end_tokens(
@@ -369,8 +596,11 @@ class ExoBatchGenerator:
         return uid
 
     def step(self) -> list[tuple[int, GenerationResponse]]:
+        if self._native_v41_engine is not None:
+            return self._native_step()
         if not self.has_work:
             return []
+        assert self._mlx_gen is not None
 
         gb = self._mlx_gen._generation_batch
         set_needs_topk(
@@ -532,6 +762,12 @@ class ExoBatchGenerator:
         return results
 
     def cancel(self, uids: list[int]) -> None:
+        if self._native_v41_engine is not None:
+            for uid in uids:
+                self._native_v41_engine.cancel(uid)
+                self._active_tasks.pop(uid, None)
+            return
+        assert self._mlx_gen is not None
         # A sequence that is generating is finished by mlx_lm at its next step, as if it had
         # reached its token limit, instead of being removed from the batch here. Removing it
         # between steps deadlocked pipeline-parallel instances; finishing is the path every
@@ -549,7 +785,16 @@ class ExoBatchGenerator:
             self._active_tasks.pop(uid, None)
 
     def close(self) -> None:
-        self._mlx_gen.close()
+        if self._native_v41_engine is not None:
+            for uid in list(self._active_tasks.keys()):
+                with contextlib.suppress(Exception):
+                    self._native_v41_engine.cancel(uid)
+            self._active_tasks.clear()
+            if self._owns_native_engine:
+                self._native_v41_engine.close()
+                self._native_v41_engine = None
+        if self._mlx_gen is not None:
+            self._mlx_gen.close()
         mx.clear_cache()
 
     def _save_prefix_cache(

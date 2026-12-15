@@ -911,6 +911,8 @@ def mlx_cleanup(
 def mx_any(bool_: bool, group: mx.distributed.Group | None) -> bool:
     if group is None:
         return bool_
+    if hasattr(group, "all_sum_i32"):
+        return int(group.all_sum_i32(1 if bool_ else 0)) > 0  # type: ignore[attr-defined]
     num_true = mx.distributed.all_sum(
         mx.array(bool_), group=group, stream=mx.default_stream(mx.Device(mx.cpu))
     )
@@ -935,6 +937,9 @@ def use_generation_stream_by_default() -> None:
 def mx_barrier(group: mx.distributed.Group | None):
     if group is None:
         return
+    if hasattr(group, "barrier"):
+        group.barrier()  # type: ignore[attr-defined]
+        return
     mx.eval(
         mx.distributed.all_sum(
             mx.array(1.0), group=group, stream=mx.default_stream(mx.Device(mx.cpu))
@@ -946,6 +951,43 @@ def mx_all_gather_tasks(
     tasks: list[TextGeneration],
     group: mx.distributed.Group | None,
 ) -> tuple[list[TextGeneration], list[TextGeneration]]:
+    if group is not None and hasattr(group, "all_gather_bytes"):
+        import struct
+
+        world_size = int(group.size())
+        uuid_byte_length = 36
+        n_tasks = len(tasks)
+        raw_counts = group.all_gather_bytes(struct.pack("<i", n_tasks))  # type: ignore[attr-defined]
+        all_counts = list(struct.unpack(f"<{world_size}i", raw_counts))
+        max_tasks = max(all_counts)
+        if max_tasks == 0:
+            return [], []
+        local_buf = bytearray(max_tasks * uuid_byte_length)
+        for i, task in enumerate(tasks):
+            b = task.task_id.encode("utf-8")
+            assert len(b) == uuid_byte_length
+            local_buf[i * uuid_byte_length : (i + 1) * uuid_byte_length] = b
+        gathered_raw = group.all_gather_bytes(bytes(local_buf))  # type: ignore[attr-defined]
+        stride = max_tasks * uuid_byte_length
+        all_task_ids: list[list[TaskId]] = []
+        for r, cnt in enumerate(all_counts):
+            base = r * stride
+            all_task_ids.append(
+                [
+                    TaskId(
+                        gathered_raw[
+                            base + i * uuid_byte_length : base + (i + 1) * uuid_byte_length
+                        ].decode("utf-8")
+                    )
+                    for i in range(cnt)
+                ]
+            )
+        agreed_ids = set[TaskId].intersection(*(set(tids) for tids in all_task_ids))
+        local_tasks = {task.task_id: task for task in tasks}
+        agreed = [local_tasks[tid] for tid in sorted(agreed_ids)]
+        different = [task for task in tasks if task.task_id not in agreed_ids]
+        return agreed, different
+
     def encode_task_id(task_id: TaskId) -> list[int]:
         utf8_task_id = task_id.encode()
         return [

@@ -677,9 +677,8 @@ kernel void dsv41_mxfp8_gemm_tiled(
   const uint S = dims.S;
   const uint K = dims.K;
   const uint kb = (K + 31u) >> 5;
-  const uint rblk = m >> 5;
   device const uchar* wrow = w_q + size_t(m) * K;
-  device const uchar* srow = w_s + size_t(rblk) * kb;
+  device const uchar* srow = w_s + size_t(m) * kb;
 
   // Tile S in groups of up to 8 rows in registers so weights are read ONLY ONCE for B=1..8!
   for (uint s0 = 0; s0 < S; s0 += 8u) {
@@ -1549,11 +1548,10 @@ kernel void dsv41_attn_oa_group_sparse_mxfp8(
   const uint D = args.head_dim;
   const uint K = gd.local_head_count * D;
   const uint kb = (K + 31u) >> 5;
-  const uint rblk = local_m >> 5;
 
-  // Weight base for this group (each group has o_lora_rank rows of width K)
+  // Weight base for this group (each group has o_lora_rank rows of width K; per-row UE8M0 scales)
   device const uchar* wrow = woa_q + size_t(gd.weight_row_offset) + size_t(local_m) * K;
-  device const uchar* srow = woa_s + size_t(gd.weight_col_stride) + size_t(rblk) * kb;
+  device const uchar* srow = woa_s + size_t(gd.weight_col_stride) + size_t(local_m) * kb;
 
   const uint S = args.num_rows;
   for (uint s0 = 0; s0 < S; s0 += 8u) {
@@ -1879,7 +1877,7 @@ kernel void dsv41_moe_down_fused_slice_to_bf16(
 
   // Register-tiled in groups of 8 rows -> ZERO register spilling on Apple M3 Ultra GPU!
   device const uchar* sw_row = sh_w2_q + size_t(d) * I_loc;
-  device const uchar* ss_row = sh_w2_s + size_t(d >> 5) * ib;
+  device const uchar* ss_row = sh_w2_s + size_t(d) * ib;
 
   for (uint s0 = 0; s0 < S; s0 += 8u) {
     const uint s_cnt = min(8u, S - s0);
@@ -1954,13 +1952,12 @@ kernel void dsv41_moe_shared_mxfp8_gate_up_2d(
 
   const uint H = args.hidden_size;
   const uint hb = H >> 5;
-  const uint rblk = i >> 5;
   const uint S = args.num_rows;
 
   device const uchar* w1r = sh_w1_q + size_t(i) * H;
-  device const uchar* s1r = sh_w1_s + size_t(rblk) * hb;
+  device const uchar* s1r = sh_w1_s + size_t(i) * hb;
   device const uchar* w3r = sh_w3_q + size_t(i) * H;
-  device const uchar* s3r = sh_w3_s + size_t(rblk) * hb;
+  device const uchar* s3r = sh_w3_s + size_t(i) * hb;
 
   for (uint s0 = 0; s0 < S; s0 += 8u) {
     const uint s_cnt = min(8u, S - s0);

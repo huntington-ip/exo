@@ -157,6 +157,7 @@ struct ModelConfig {
   uint32_t dspark_markov_rank = kDsparkMarkovRank;
   uint32_t dspark_n_routed_experts = kDsparkRoutedExperts;
   uint32_t dspark_num_experts_per_tok = kDsparkExpertsPerTok;
+  uint32_t engram_pad_token_id = kEngramPadTokenId;
   bool norm_topk_prob = true;
 };
 
@@ -366,11 +367,11 @@ static_assert(sizeof(KernelRunArgs) == 112, "KernelRunArgs must be 112 bytes");
 // Enables ZERO-Python 6-Mac distributed serving where only Rank 0 runs HTTP/SSE + scheduler!
 struct alignas(64) StepControlPacket {
   uint32_t magic = 0xD541C0DEu;
-  uint32_t cmd = 0;  // 0=noop, 1=forward_step, 2=dspark_draft, 3=reset_slot, 4=shutdown, 5=rollback
+  uint32_t cmd = 0;  // 0=noop, 1=forward_step, 2=dspark_draft, 3=reset_slot, 4=shutdown, 5=rollback+emit, 6=empty_batch
   uint32_t num_rows = 0;
   uint32_t num_rollbacks = 0;
   uint32_t reset_slot_id = 0;
-  uint32_t flags = 0;
+  uint32_t flags = 0;  // cmd==1: bit0=gather_full_logits; cmd==3: int32_t slot_id; cmd==5: n_emitted tokens
   int32_t tokens[kMaxVerifyRows]{};
   uint32_t slot_ids[kMaxVerifyRows]{};
   uint32_t seq_positions[kMaxVerifyRows]{};
