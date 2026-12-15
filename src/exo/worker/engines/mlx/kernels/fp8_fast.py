@@ -1190,13 +1190,13 @@ _KV_NORM_ROPE_FP8_BODY = r"""
     if (sg == 0u) {
         float t = (lane < 16u) ? tg_sq[lane] : 0.0f;
         t = simd_sum(t);
-        if (lane == 0u) tg_sq[0] = rsqrt(t * (1.0f / 512.0f) + fparams[0]);
+        if (lane == 0u) tg_sq[0] = 1.0f / sqrt(t * (1.0f / 512.0f) + fparams[0]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_rms = tg_sq[0];
 
-    // Exact intermediate T cast matching self.kv_norm(x)
-    float nv = (float)((T)(v * inv_rms * (float)weight[tid]));
+    // Match MLX mx.fast.rms_norm exactly: cast normalized x to T, then multiply by weight in T.
+    float nv = (float)((T)((float)((T)(v * inv_rms)) * (float)weight[tid]));
 
     // Trailing RoPE via 1-cycle simd_shuffle_xor(1) — zero shared memory!
     uint32_t head_dim = 512u - rope_dim;
