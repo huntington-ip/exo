@@ -61,6 +61,9 @@ inline constexpr uint32_t kEngramMaxNgram = 4;
 inline constexpr uint32_t kEngramVocabSize = 16000000;
 inline constexpr uint32_t kEngramNHeads = 8;
 inline constexpr uint32_t kEngramHeadDim = 256;
+inline constexpr uint32_t kEngramCols = (kEngramMaxNgram - 1) * kEngramNHeads;  // 24
+inline constexpr uint32_t kEngramRowDim = kEngramCols * kEngramHeadDim;         // 6144
+inline constexpr uint64_t kEngramChunkRows = 8000000ULL;  // ~2.05 GB per Metal chunk (< 2.15 GB limit)
 inline constexpr uint32_t kEngramPadTokenId = 2;
 inline constexpr uint32_t kEngramCompressedVocab = 99092;
 
@@ -77,6 +80,34 @@ inline constexpr uint32_t kMaxDraftPerSlot = 8;   // 4 DSpark or up to 7 PLD
 inline constexpr uint32_t kMaxVerifyRows = 40;    // e.g. 4 users x 10 or 8 users x 5
 inline constexpr uint32_t kQuantBlock32 = 32;
 inline constexpr uint32_t kDualSliceSplit = 2;    // Overlap slice 0 RDMA with slice 1 GEMM
+inline constexpr uint32_t kSwaRingSize = 256;     // Ring >= sliding_window(128) + max_verify(40)
+inline constexpr uint32_t kDefaultMaxCsa = 8192;  // Up to 16,384 tokens on ratio=2 layers
+
+// Helpers matching model.py layer routing bit-for-bit
+inline constexpr int32_t kv_source_index_for_layer(uint32_t layer_idx) noexcept {
+  if (layer_idx < 2u) return -1;
+  if (layer_idx < 8u) return 0;
+  if (layer_idx < 14u) return 1;
+  if (layer_idx < 20u) return 2;
+  return 3;
+}
+inline constexpr bool is_kv_source_layer(uint32_t layer_idx) noexcept {
+  return layer_idx == 2u || layer_idx == 8u || layer_idx == 14u || layer_idx == 20u;
+}
+inline constexpr bool is_index_source_layer(uint32_t layer_idx) noexcept {
+  return layer_idx == 2u || layer_idx == 8u || layer_idx == 14u || layer_idx == 20u ||
+         layer_idx == 24u || layer_idx == 28u || layer_idx == 32u || layer_idx == 36u;
+}
+inline constexpr uint32_t compress_ratio_for_layer(uint32_t layer_idx) noexcept {
+  if (layer_idx < 2u) return 0u;
+  if (layer_idx < 20u) return 2u;
+  return 1u;
+}
+inline constexpr int32_t engram_index_for_layer(uint32_t layer_idx) noexcept {
+  if (layer_idx == kEngramLayer0) return 0;
+  if (layer_idx == kEngramLayer1) return 1;
+  return -1;
+}
 
 // Compress ratios per layer (layers 0..39 + 3 MTP stages)
 inline constexpr std::array<uint8_t, 43> kCompressRatios = {
@@ -106,6 +137,7 @@ struct ModelConfig {
   uint32_t n_routed_experts = kNumRoutedExperts;
   uint32_t num_experts_per_tok = kNumExpertsPerTok;
   float routed_scaling_factor = kRoutedScalingFactor;
+  float gate_temp = 1.0f;
   float swiglu_limit = kSwigluLimit;
   float rms_norm_eps = kRmsNormEps;
   uint32_t sliding_window = kSlidingWindow;
@@ -168,16 +200,13 @@ struct TpPlan {
   uint32_t slice1_hidden_count = 2560;
 };
 
-// Matches src/exo/worker/engines/mlx/models/deepseek_v41/model.py::_head_partition
+// Matches src/exo/worker/engines/mlx/models/deepseek_v41/model.py::_head_partition bit-for-bit:
+// base, rem = divmod(num_heads, world_size) -> [11, 11, 11, 11, 10, 10] for 64 heads / 6 ranks.
 inline std::vector<uint32_t> compute_head_partition(uint32_t num_heads, uint32_t world_size) {
   std::vector<uint32_t> counts(world_size, 0);
   if (world_size == 0) return counts;
   const uint32_t base = num_heads / world_size;
   const uint32_t rem = num_heads % world_size;
-  // Spread remainder evenly across the two halves of the mesh (11,11,10,11,11,10 for 64/6)
-  if (num_heads == 64 && world_size == 6) {
-    return {11, 11, 10, 11, 11, 10};
-  }
   for (uint32_t r = 0; r < world_size; ++r) {
     counts[r] = base + (r < rem ? 1u : 0u);
   }
@@ -337,7 +366,7 @@ static_assert(sizeof(KernelRunArgs) == 112, "KernelRunArgs must be 112 bytes");
 // Enables ZERO-Python 6-Mac distributed serving where only Rank 0 runs HTTP/SSE + scheduler!
 struct alignas(64) StepControlPacket {
   uint32_t magic = 0xD541C0DEu;
-  uint32_t cmd = 0;  // 0=noop, 1=forward_step, 2=dspark_draft, 3=reset_slot, 4=shutdown
+  uint32_t cmd = 0;  // 0=noop, 1=forward_step, 2=dspark_draft, 3=reset_slot, 4=shutdown, 5=rollback
   uint32_t num_rows = 0;
   uint32_t num_rollbacks = 0;
   uint32_t reset_slot_id = 0;
@@ -347,6 +376,12 @@ struct alignas(64) StepControlPacket {
   uint32_t seq_positions[kMaxVerifyRows]{};
   uint32_t rollback_slot_ids[kMaxBatchSlots]{};
   uint32_t rollback_seq_lens[kMaxBatchSlots]{};
+  // DSpark batched draft payload (cmd == 2)
+  uint32_t draft_num_slots = 0;
+  uint32_t draft_proposal_len = 4;
+  uint32_t draft_slot_ids[kMaxBatchSlots]{};
+  int32_t draft_anchors[kMaxBatchSlots]{};
+  uint32_t draft_ctx_counts[kMaxBatchSlots]{};
 };
 
 // Exact YaRN & Plain RoPE inverse frequency table matching model.py::rope_periods() bit-for-bit!

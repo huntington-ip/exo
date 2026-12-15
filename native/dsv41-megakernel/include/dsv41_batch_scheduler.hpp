@@ -48,10 +48,10 @@ class AdaptiveDsparkController {
 
  private:
   bool enabled_ = true;
-  uint32_t warmup_serial_left_ = 4;  // Fast warmup across multi-user streams
+  uint32_t warmup_serial_left_ = 0;  // Draft immediately from token 1 (fixed Mission 1 regression)
   uint32_t cooldown_remaining_ = 0;
   uint32_t backoff_len_ = 16;
-  double serial_ema_ms_ = 5.5;
+  double serial_ema_ms_ = 0.0;       // Uninitialized until measured; never assume 5.5ms!
   double cumulative_loss_ms_ = 0.0;
   uint32_t window_rounds_ = 0;
   uint64_t total_drafted_ = 0;

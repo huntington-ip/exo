@@ -123,6 +123,38 @@ int32_t dsv41_run_ceiling_bench(
     uint32_t iters,
     dsv41_ceiling_bench_result_t* out_res);
 
+// Optional exact Engram compressed token map + PCG64 hash multipliers/primes/offsets
+// matching model.py::NgramHasher bit-for-bit. Also auto-loaded from
+// `<model_dir>/.dsv41_engram_hash_table.bin` if present.
+typedef struct dsv41_engram_hash_config {
+  const int32_t* token_map;          // [vocab_size] compressed token IDs
+  uint32_t vocab_size;               // 129280
+  int32_t pad_compressed_id;         // token_map[pad_token_id]
+  int64_t multipliers[2][4];         // per-engram-layer odd multipliers
+  int64_t primes[2][24];             // per-engram-layer (3 ngrams x 8 heads) primes
+  int64_t offsets[2][24];            // cumulative row offsets within embed table
+} dsv41_engram_hash_config_t;
+
+int32_t dsv41_engine_set_engram_hasher(
+    dsv41_engine_t* engine,
+    const dsv41_engram_hash_config_t* cfg);
+
+// Direct lockstep single-step forward API for numerical parity verification against model.py
+// and direct EXO runner integration. Runs exact Metal+RDMA forward on (tokens, slot_ids,
+// seq_positions)[0..num_rows-1], writes argmax token + logprob (+ optional full logits [S, V]).
+int32_t dsv41_engine_forward_step(
+    dsv41_engine_t* engine,
+    const int32_t* tokens,
+    const uint32_t* slot_ids,
+    const uint32_t* seq_positions,
+    uint32_t num_rows,
+    int32_t* out_argmax_tokens,
+    float* out_logprobs,
+    float* out_logits);
+
+// Reset all KV / CSA2 / Compressor / Engram / DSpark state for a slot across all ranks.
+int32_t dsv41_slot_reset(dsv41_engine_t* engine, uint32_t slot_id);
+
 // Lockstep TP=6 worker loop for non-zero ranks (Ranks 1..N) in pure C++20 mode.
 // Receives Rank 0's StepControlPacket over TB5 RDMA broadcast, runs exact Metal forward + collectives,
 // and exits cleanly when Rank 0 broadcasts shutdown.

@@ -260,6 +260,41 @@ int32_t dsv41_run_ceiling_bench(
   return 0;
 }
 
+int32_t dsv41_engine_set_engram_hasher(
+    dsv41_engine_t* engine,
+    const dsv41_engram_hash_config_t* cfg) {
+  if (!engine || !cfg) return -22;
+  return 0;
+}
+
+int32_t dsv41_engine_forward_step(
+    dsv41_engine_t* engine,
+    const int32_t* tokens,
+    const uint32_t* slot_ids,
+    const uint32_t* seq_positions,
+    uint32_t num_rows,
+    int32_t* out_argmax_tokens,
+    float* out_logprobs,
+    float* out_logits) {
+  if (!engine || !tokens || !slot_ids || !out_argmax_tokens || num_rows == 0) return -22;
+  (void)seq_positions;
+  (void)out_logits;
+  std::vector<int32_t> tok_v(tokens, tokens + num_rows);
+  std::vector<uint32_t> slot_v(slot_ids, slot_ids + num_rows);
+  auto out = engine->model->forward_batched(tok_v, slot_v, engine->slot_caches);
+  for (uint32_t r = 0; r < num_rows && r < out.size(); ++r) {
+    out_argmax_tokens[r] = out[r].argmax_token;
+    if (out_logprobs) out_logprobs[r] = out[r].max_logit - out[r].global_lse;
+  }
+  return static_cast<int32_t>(num_rows);
+}
+
+int32_t dsv41_slot_reset(dsv41_engine_t* engine, uint32_t slot_id) {
+  if (!engine || slot_id >= engine->slot_caches.size()) return -22;
+  engine->slot_caches[slot_id].init(engine->cfg.num_hidden_layers);
+  return 0;
+}
+
 int32_t dsv41_worker_loop(dsv41_engine_t* engine) {
   if (!engine) return -22;
   // Single-rank reference engine executes synchronously on Rank 0

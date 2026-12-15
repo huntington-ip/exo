@@ -7,8 +7,11 @@ controllers shared between the native C-ABI engine and the MLX fallback path.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import platform
+import struct
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -216,6 +219,17 @@ class _CeilingBenchResult(ctypes.Structure):
     ]
 
 
+class _EngramHashConfig(ctypes.Structure):
+    _fields_ = [
+        ("token_map", ctypes.POINTER(ctypes.c_int32)),
+        ("vocab_size", ctypes.c_uint32),
+        ("pad_compressed_id", ctypes.c_int32),
+        ("multipliers", (ctypes.c_int64 * 4) * 2),
+        ("primes", (ctypes.c_int64 * 24) * 2),
+        ("offsets", (ctypes.c_int64 * 24) * 2),
+    ]
+
+
 @dataclass(frozen=True)
 class NativeEmittedToken:
     request_id: int
@@ -278,13 +292,16 @@ def find_bundled_native_library() -> tuple[Path | None, Path | None]:
     )
 
     here = Path(__file__).resolve().parent
-    # Search order: installed package bundle -> repo native/dsv41-megakernel/build
-    search_dirs = [
-        here / "native_lib",
-        here.parents[6] / "native" / "dsv41-megakernel" / "build"
-        if len(here.parents) > 6
-        else here,
-    ]
+    # Search order: installed package bundle -> PyInstaller _MEIPASS -> repo native/ build
+    search_dirs: list[Path] = [here / "native_lib"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        search_dirs.append(
+            Path(meipass) / "exo" / "worker" / "engines" / "mlx" / "models" / "deepseek_v41" / "native_lib"
+        )
+        search_dirs.append(Path(meipass))
+    if len(here.parents) > 6:
+        search_dirs.append(here.parents[6] / "native" / "dsv41-megakernel" / "build")
     for d in search_dirs:
         if not d.is_dir():
             continue
@@ -299,6 +316,55 @@ def find_bundled_native_library() -> tuple[Path | None, Path | None]:
 def is_native_megakernel_available() -> bool:
     lib_path, _ = find_bundled_native_library()
     return lib_path is not None
+
+
+def ensure_engram_hash_table(model_dir: str | Path) -> Path | None:
+    """Write `<model_dir>/.dsv41_engram_hash_table.bin` matching model.py::NgramHasher bit-for-bit.
+
+    Runs purely from `tokenizer.json` + `config.json` (zero model weight loading, <100 ms) so
+    both `DSV41NativeBatchEngine` and standalone C++ binaries use exact Engram hashes.
+    """
+    model_path = Path(model_dir)
+    out_path = model_path / ".dsv41_engram_hash_table.bin"
+    if out_path.is_file() and out_path.stat().st_size > 1024:
+        return out_path
+    cfg_path = model_path / "config.json"
+    tok_path = model_path / "tokenizer.json"
+    if not cfg_path.is_file() or not tok_path.is_file():
+        return None
+    try:
+        from exo.worker.engines.mlx.models.deepseek_v41.model import (
+            EngramLayout,
+            ModelArgs,
+            NgramHasher,
+            build_compressed_token_map,
+        )
+
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        args = ModelArgs.from_dict(raw_cfg)
+        token_map, vocab = build_compressed_token_map(tok_path)
+        layout = EngramLayout.from_args(args)
+        h0 = NgramHasher(layout, 0, token_map, vocab, args.engram_pad_token_id)
+        h1 = NgramHasher(layout, 1, token_map, vocab, args.engram_pad_token_id)
+
+        vs = len(token_map)
+        mn = int(layout.max_ngram_size)
+        nh = int(layout.n_heads)
+        cols = (mn - 1) * nh
+        tmp_path = out_path.with_suffix(".bin.tmp")
+        with tmp_path.open("wb") as f:
+            f.write(struct.pack("<IIIIq", 0x454E4731, vs, mn, nh, int(h0.pad)))
+            f.write(struct.pack(f"<{vs}q", *[int(x) for x in h0.token_map.tolist()]))
+            f.write(struct.pack(f"<{mn}q", *[int(x) for x in h0.multipliers.tolist()]))
+            f.write(struct.pack(f"<{mn}q", *[int(x) for x in h1.multipliers.tolist()]))
+            f.write(struct.pack(f"<{cols}q", *[int(x) for x in h0.primes.reshape(-1).tolist()]))
+            f.write(struct.pack(f"<{cols}q", *[int(x) for x in h1.primes.reshape(-1).tolist()]))
+            f.write(struct.pack(f"<{cols}q", *[int(x) for x in h0.offsets.reshape(-1).tolist()]))
+            f.write(struct.pack(f"<{cols}q", *[int(x) for x in h1.offsets.reshape(-1).tolist()]))
+        os.replace(tmp_path, out_path)
+        return out_path
+    except Exception:
+        return None
 
 
 class DSV41NativeBatchEngine:
@@ -348,6 +414,9 @@ class DSV41NativeBatchEngine:
         abi = int(self._lib.dsv41_abi_version())
         if abi != DSV41_ABI_VERSION:
             raise RuntimeError(f"ABI mismatch: library={abi} expected={DSV41_ABI_VERSION}")
+
+        # Ensure exact Engram hash table binary exists before engine load (zero weight RAM)
+        ensure_engram_hash_table(model_dir)
 
         opts = _EngineOptions(
             abi_version=DSV41_ABI_VERSION,
@@ -402,6 +471,110 @@ class DSV41NativeBatchEngine:
             ctypes.POINTER(_CeilingBenchResult),
         ]
         self._lib.dsv41_run_ceiling_bench.restype = ctypes.c_int32
+        self._lib.dsv41_engine_set_engram_hasher.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_EngramHashConfig),
+        ]
+        self._lib.dsv41_engine_set_engram_hasher.restype = ctypes.c_int32
+        self._lib.dsv41_engine_forward_step.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        self._lib.dsv41_engine_forward_step.restype = ctypes.c_int32
+        self._lib.dsv41_slot_reset.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self._lib.dsv41_slot_reset.restype = ctypes.c_int32
+        self._lib.dsv41_worker_loop.argtypes = [ctypes.c_void_p]
+        self._lib.dsv41_worker_loop.restype = ctypes.c_int32
+        self._lib.dsv41_engine_request_shutdown.argtypes = [ctypes.c_void_p]
+        self._lib.dsv41_engine_request_shutdown.restype = None
+
+    def set_engram_hasher(
+        self,
+        token_map: Sequence[int],
+        pad_compressed_id: int,
+        multipliers_l1: Sequence[int],
+        multipliers_l14: Sequence[int],
+        primes_l1: Sequence[int],
+        primes_l14: Sequence[int],
+        offsets_l1: Sequence[int],
+        offsets_l14: Sequence[int],
+    ) -> None:
+        if not self._handle:
+            raise RuntimeError("Engine already closed")
+        vs = len(token_map)
+        tm_arr = (ctypes.c_int32 * vs)(*[int(x) for x in token_map])
+        cfg = _EngramHashConfig()
+        cfg.token_map = tm_arr
+        cfg.vocab_size = vs
+        cfg.pad_compressed_id = int(pad_compressed_id)
+        for i in range(4):
+            cfg.multipliers[0][i] = int(multipliers_l1[i])
+            cfg.multipliers[1][i] = int(multipliers_l14[i])
+        for i in range(24):
+            cfg.primes[0][i] = int(primes_l1[i])
+            cfg.primes[1][i] = int(primes_l14[i])
+            cfg.offsets[0][i] = int(offsets_l1[i])
+            cfg.offsets[1][i] = int(offsets_l14[i])
+        rc = int(self._lib.dsv41_engine_set_engram_hasher(self._handle, ctypes.byref(cfg)))
+        if rc != 0:
+            raise RuntimeError(f"dsv41_engine_set_engram_hasher failed: {rc}")
+
+    def forward_step(
+        self,
+        tokens: Sequence[int],
+        slot_ids: Sequence[int],
+        seq_positions: Sequence[int],
+        *,
+        return_logits: bool = False,
+        vocab_size: int = 129280,
+    ) -> tuple[list[int], list[float], list[float] | None]:
+        if not self._handle:
+            raise RuntimeError("Engine already closed")
+        n = len(tokens)
+        tok_arr = (ctypes.c_int32 * n)(*[int(t) for t in tokens])
+        slot_arr = (ctypes.c_uint32 * n)(*[int(s) for s in slot_ids])
+        pos_arr = (ctypes.c_uint32 * n)(*[int(p) for p in seq_positions])
+        out_tok = (ctypes.c_int32 * n)()
+        out_lp = (ctypes.c_float * n)()
+        out_logits = (ctypes.c_float * (n * vocab_size))() if return_logits else None
+        rc = int(
+            self._lib.dsv41_engine_forward_step(
+                self._handle,
+                tok_arr,
+                slot_arr,
+                pos_arr,
+                n,
+                out_tok,
+                out_lp,
+                out_logits,
+            )
+        )
+        if rc < 0:
+            raise RuntimeError(f"dsv41_engine_forward_step failed: {rc}")
+        logits_list = [float(out_logits[i]) for i in range(n * vocab_size)] if out_logits is not None else None
+        return [int(out_tok[i]) for i in range(n)], [float(out_lp[i]) for i in range(n)], logits_list
+
+    def slot_reset(self, slot_id: int) -> None:
+        if not self._handle:
+            return
+        rc = int(self._lib.dsv41_slot_reset(self._handle, int(slot_id)))
+        if rc != 0:
+            raise RuntimeError(f"dsv41_slot_reset failed: {rc}")
+
+    def worker_loop(self) -> int:
+        if not self._handle:
+            raise RuntimeError("Engine already closed")
+        return int(self._lib.dsv41_worker_loop(self._handle))
+
+    def request_shutdown(self) -> None:
+        if self._handle:
+            self._lib.dsv41_engine_request_shutdown(self._handle)
 
     @property
     def backend_name(self) -> str:

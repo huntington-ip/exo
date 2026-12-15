@@ -63,7 +63,7 @@ bool AdaptiveDsparkController::should_draft() const noexcept {
 
 void AdaptiveDsparkController::record_serial_step(double step_ms) noexcept {
   if (step_ms > 0.0) {
-    serial_ema_ms_ = 0.8 * serial_ema_ms_ + 0.2 * step_ms;
+    serial_ema_ms_ = (serial_ema_ms_ <= 0.0) ? step_ms : (0.8 * serial_ema_ms_ + 0.2 * step_ms);
   }
   if (warmup_serial_left_ > 0) {
     --warmup_serial_left_;
@@ -79,20 +79,20 @@ void AdaptiveDsparkController::record_draft_round(
   total_drafted_ += drafted;
   total_accepted_ += accepted;
   if (!enabled_) return;
-
-  // Net tokens produced in this round = accepted + 1 (bonus token from target)
-  const double serial_equiv_ms = static_cast<double>(accepted + 1u) * serial_ema_ms_;
+  // Do not enter false cooldown before a real serial baseline has been observed,
+  // unless acceptance is genuinely collapsing (<0.5 tok/round over a full window).
+  const double base_ms = (serial_ema_ms_ > 0.0) ? serial_ema_ms_ : (round_ms * 0.72);
+  const double serial_equiv_ms = static_cast<double>(accepted + 1u) * base_ms;
   const double delta_ms = round_ms - serial_equiv_ms;  // >0 means drafting lost time
   cumulative_loss_ms_ = std::max(0.0, cumulative_loss_ms_ + delta_ms);
   ++window_rounds_;
 
-  if (window_rounds_ >= 3) {
-    if (cumulative_loss_ms_ > 0.5 * serial_ema_ms_) {
+  if (window_rounds_ >= 4) {
+    if (cumulative_loss_ms_ > 0.75 * base_ms) {
       cooldown_remaining_ = backoff_len_;
       backoff_len_ = std::min<uint32_t>(128u, backoff_len_ * 2u);
       cumulative_loss_ms_ = 0.0;
     } else if (delta_ms < 0.0) {
-      // Drafting is winning — reset backoff length quickly
       backoff_len_ = 16u;
       cumulative_loss_ms_ = 0.0;
     }

@@ -294,9 +294,9 @@ void test_tp6_distributed_parity() {
   cfg.num_experts_per_tok = 4;
   cfg.sliding_window = 64;
 
-  // Also verify real DeepSeek-V4.1 64-head / 6-Mac partition gives [11,11,10,11,11,10]
+  // Also verify real DeepSeek-V4.1 64-head / 6-Mac partition gives [11,11,11,11,10,10] (exact model.py)
   auto p64 = compute_head_partition(64, 6);
-  EXPECT_TRUE(p64 == std::vector<uint32_t>({11, 11, 10, 11, 11, 10}));
+  EXPECT_TRUE(p64 == std::vector<uint32_t>({11, 11, 11, 11, 10, 10}));
 
   // Baseline TP=1
   auto t1 = rdma::create_single_rank_transport();
@@ -414,14 +414,13 @@ void test_scheduler_pld_and_rollback() {
   EXPECT_TRUE(pld.matched_ngram == 4);
   EXPECT_TRUE(pld.draft_tokens == std::vector<int32_t>({50, 60, 70, 80}));
 
-  // Adaptive DSpark triggers cooldown when drafting loses time, then recovers
+  // Adaptive DSpark starts immediately in DSpark mode (no warmup stall), triggers cooldown after 6 losing rounds, then recovers
   AdaptiveDsparkController ctrl(true);
+  EXPECT_TRUE(ctrl.should_draft());
   for (int w = 0; w < 4; ++w) ctrl.record_serial_step(5.0);
   EXPECT_TRUE(ctrl.should_draft());
-  // 3 bad rounds where 0 drafts accepted and round took 9 ms vs 5 ms serial
-  ctrl.record_draft_round(4, 0, 9.0);
-  ctrl.record_draft_round(4, 0, 9.0);
-  ctrl.record_draft_round(4, 0, 9.0);
+  // 6 bad rounds where 0 drafts accepted and round took 9 ms vs 5 ms serial
+  for (int b = 0; b < 6; ++b) ctrl.record_draft_round(4, 0, 9.0);
   EXPECT_TRUE(!ctrl.should_draft());  // Backoff engaged!
   for (int i = 0; i < 16; ++i) ctrl.record_serial_step(5.0);
   EXPECT_TRUE(ctrl.should_draft());   // Cooldown expired cleanly!
@@ -539,23 +538,36 @@ void test_metal_shader_contract() {
       "kernel void dsv41_mhc_expand_dual_slice_bf16",
       "kernel void dsv41_final_collapse_rms_norm",
       "kernel void dsv41_mxfp8_gemm_tiled",
+      "kernel void dsv41_f32_gemm_tiled",
       "kernel void dsv41_rms_norm_rows",
       "kernel void dsv41_rope_q_and_kv_append",
-      "kernel void dsv41_kv_compressor_step",
+      "kernel void dsv41_comp_save_pending",
+      "kernel void dsv41_comp_gather_pairs",
+      "kernel void dsv41_kv_compressor_pool_rope_fp4",
+      "kernel void dsv41_indexer_k_norm_rope_fp4",
+      "kernel void dsv41_indexer_q_rope_fp4",
       "kernel void dsv41_indexer_score_csa",
+      "kernel void dsv41_indexer_topk512",
       "kernel void dsv41_sparse_mla_2kv_splitk",
       "kernel void dsv41_sparse_mla_splitk_reduce_invrope",
       "kernel void dsv41_attn_oa_group_sparse_mxfp8",
-      "kernel void dsv41_moe_router_score_mt",
+      "kernel void dsv41_moe_router_score_f32",
       "kernel void dsv41_moe_router_topk_dedup",
       "kernel void dsv41_moe_routed_mxfp4_gate_up_2d",
       "kernel void dsv41_moe_down_fused_slice_to_bf16",
       "kernel void dsv41_moe_shared_mxfp8_gate_up_2d",
+      "kernel void dsv41_engram_gather_chunk_bf16",
+      "kernel void dsv41_bf16_to_f32_flat",
       "kernel void dsv41_engram_gate_and_fuse",
       "kernel void dsv41_lm_head_vocab_tiled_stage1",
       "kernel void dsv41_lm_head_vocab_reduce_stage2",
+      "kernel void dsv41_lm_head_logits_local",
+      "kernel void dsv41_capture_stream_mean",
+      "kernel void dsv41_rmsnorm_rows_inplace",
+      "kernel void dsv41_dspark_ctx_kv_append",
+      "kernel void dsv41_dspark_q_blk_kv_rope",
       "kernel void dsv41_dspark_block_attn",
-      "kernel void dsv41_dspark_markov_bias",
+      "kernel void dsv41_dspark_markov_step_stage1",
       "kernel void dsv41_persistent_superkernel_probe",
   };
   for (const char* k : kernels) {

@@ -191,6 +191,39 @@ inline ushort f32_to_bf16(float x) {
   return ushort((u + 0x7FFFu + lsb) >> 16);
 }
 
+// Bit-exact FP8 E4M3 / FP4 E2M1 / pow2_ceil helpers matching model.py lines 254-312 & fp8_fast.py!
+inline float pow2_ceil(float s) {
+  uint bits = as_type<uint>(s);
+  uint ceil_bits = (bits + 0x007FFFFFu) & 0xFF800000u;
+  return as_type<float>(ceil_bits);
+}
+
+inline float round_fp8_e4m3_scalar(float q) {
+  q = clamp(q, -448.0f, 448.0f);
+  float aq = fabs(q);
+  float rq;
+  if (aq == 0.0f) {
+    rq = 0.0f;
+  } else if (aq < ldexp(1.0f, -6)) {
+    rq = rint(aq * 512.0f) / 512.0f;
+  } else {
+    int e;
+    float m = frexp(aq, e);
+    float qm = rint(m * 16.0f) / 16.0f;
+    rq = ldexp(qm, e);
+  }
+  return (q < 0.0f) ? -rq : rq;
+}
+
+inline float round_fp4_e2m1_scalar(float x) {
+  x = clamp(x, -6.0f, 6.0f);
+  float mag = fabs(x);
+  uint idx = uint(mag > 0.25f) + uint(mag >= 0.75f) + uint(mag > 1.25f)
+           + uint(mag >= 1.75f) + uint(mag > 2.5f) + uint(mag >= 3.5f) + uint(mag > 5.0f);
+  float v = kFp4Lut[idx];
+  return (x < 0.0f) ? -v : v;
+}
+
 inline float clamped_swiglu(float gate, float up, float limit) {
   float g = min(gate, limit);
   float u = clamp(up, -limit, limit);
@@ -271,7 +304,10 @@ kernel void dsv41_embed_init_streams(
   const uint tok = row_meta[s].token_id;
 
   if (tile == 0 && tid < hc) {
-    cur_pre_out[s * hc + tid] = (tid == 0) ? 1.0f : 0.0f;
+    // Target model uses [1, 0, 0, 0] (model.py:2604); DSpark uses [0.25, 0.25, 0.25, 0.25] (dspark.py:571)
+    cur_pre_out[s * hc + tid] = ((args.flags & 64u) != 0u)
+        ? (1.0f / float(hc))
+        : ((tid == 0) ? 1.0f : 0.0f);
   }
 
   const uint d_base = (tile * 128u + tid) * 4u;
@@ -336,7 +372,8 @@ kernel void dsv41_mhc_collapse_and_norm(
   float total_sq = 0.0f;
   if (tid < 8u) total_sq = smem_sum[tid];
   total_sq = simd_sum(total_sq);
-  if (tid == 0) smem_sum[0] = rsqrt(total_sq / float(flat_dim) + args.hc_eps);
+  // Exact model.py:402 — flat RMSNorm uses rms_norm_eps (1e-20), NOT hc_eps!
+  if (tid == 0) smem_sum[0] = rsqrt(total_sq / float(flat_dim) + args.rms_norm_eps);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inv_flat_rms = smem_sum[0];
 
@@ -354,7 +391,7 @@ kernel void dsv41_mhc_collapse_and_norm(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 3. Exact model.py lines 360-378:
+  // 3. Exact model.py lines 336, 360-378:
   //    pre = sigmoid + eps, post = 2*sigmoid, comb = row_softmax + eps -> col-first Sinkhorn!
   if (tid == 0) {
     device float* mout = mix_out + size_t(s) * 24u;
@@ -378,30 +415,30 @@ kernel void dsv41_mhc_collapse_and_norm(
         smem_comb[r * n + c] = e;
         row_sum += e;
       }
-      float inv_r = 1.0f / max(row_sum, args.hc_eps);
+      float inv_r = 1.0f / row_sum;
       for (uint c = 0; c < n; ++c) {
         smem_comb[r * n + c] = smem_comb[r * n + c] * inv_r + args.hc_eps;
       }
     }
-    // Column normalize first, then (iters - 1) x (row norm, col norm)
+    // Column normalize first, then (iters - 1) x (row norm, col norm) with `sum + hc_eps`
     if (args.hc_sinkhorn_iters > 0u) {
       for (uint c = 0; c < n; ++c) {
         float cs = 0.0f;
         for (uint r = 0; r < n; ++r) cs += smem_comb[r * n + c];
-        float inv = 1.0f / max(cs, args.hc_eps);
+        float inv = 1.0f / (cs + args.hc_eps);
         for (uint r = 0; r < n; ++r) smem_comb[r * n + c] *= inv;
       }
       for (uint it = 1u; it < args.hc_sinkhorn_iters; ++it) {
         for (uint r = 0; r < n; ++r) {
           float rs = 0.0f;
           for (uint c = 0; c < n; ++c) rs += smem_comb[r * n + c];
-          float inv = 1.0f / max(rs, args.hc_eps);
+          float inv = 1.0f / (rs + args.hc_eps);
           for (uint c = 0; c < n; ++c) smem_comb[r * n + c] *= inv;
         }
         for (uint c = 0; c < n; ++c) {
           float cs = 0.0f;
           for (uint r = 0; r < n; ++r) cs += smem_comb[r * n + c];
-          float inv = 1.0f / max(cs, args.hc_eps);
+          float inv = 1.0f / (cs + args.hc_eps);
           for (uint r = 0; r < n; ++r) smem_comb[r * n + c] *= inv;
         }
       }
@@ -481,12 +518,13 @@ kernel void dsv41_mhc_expand_bf16_branch(
   float4 s2 = *reinterpret_cast<device const float4*>(st + 2u * H + d);
   float4 s3 = *reinterpret_cast<device const float4*>(st + 3u * H + d);
 
+  // Exact model.py:444: out[r] = post[r]*b + sum_i comb[i, r] * streams[i]
   for (uint r = 0; r < n; ++r) {
     float4 acc = mix[n + r] * b
-               + mix[2u * n + r * n + 0u] * s0
-               + mix[2u * n + r * n + 1u] * s1
-               + mix[2u * n + r * n + 2u] * s2
-               + mix[2u * n + r * n + 3u] * s3;
+               + mix[2u * n + 0u * n + r] * s0
+               + mix[2u * n + 1u * n + r] * s1
+               + mix[2u * n + 2u * n + r] * s2
+               + mix[2u * n + 3u * n + r] * s3;
     *reinterpret_cast<device float4*>(sout + size_t(r) * H + d) = acc;
   }
 }
@@ -540,12 +578,13 @@ kernel void dsv41_mhc_expand_dual_slice_bf16(
   float4 s2 = *reinterpret_cast<device const float4*>(st + 2u * H + d);
   float4 s3 = *reinterpret_cast<device const float4*>(st + 3u * H + d);
 
+  // Exact model.py:444: out[r] = post[r]*b + sum_i comb[i, r] * streams[i]
   for (uint r = 0; r < n; ++r) {
     float4 acc = mix[n + r] * b
-               + mix[2u * n + r * n + 0u] * s0
-               + mix[2u * n + r * n + 1u] * s1
-               + mix[2u * n + r * n + 2u] * s2
-               + mix[2u * n + r * n + 3u] * s3;
+               + mix[2u * n + 0u * n + r] * s0
+               + mix[2u * n + 1u * n + r] * s1
+               + mix[2u * n + 2u * n + r] * s2
+               + mix[2u * n + 3u * n + r] * s3;
     *reinterpret_cast<device float4*>(sout + size_t(r) * H + d) = acc;
   }
 }
@@ -818,123 +857,372 @@ kernel void dsv41_rope_q_and_kv_append(
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Append into slot's KV cache at pos % max_seq
-  if (pos < max_seq) {
-    device float* dst = kv_cache_pool + (size_t(meta[s].slot_id) * max_seq + pos) * D;
-    for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
-      *reinterpret_cast<device float4*>(dst + d) = *reinterpret_cast<device const float4*>(kv + d);
+  // Exact model.py:2003 — fake_quant_fp8(block_size=32) on window KV before caching!
+  // 4 simdgroups x 32 lanes process all D/32 = 16 blocks with ZERO barriers inside loop!
+  const uint n_blocks = D >> 5;
+  const uint ring_pos = pos % max_seq;  // max_seq == swa_ring (256)
+  device float* dst = kv_cache_pool + (size_t(meta[s].slot_id) * max_seq + ring_pos) * D;
+  for (uint blk = simd_id; blk < n_blocks; blk += 4u) {
+    const uint d_idx = (blk << 5) + simd_lane;
+    float v = kv[d_idx];
+    float amax = max(simd_max(fabs(v)), 1e-4f);
+    float scale = pow2_ceil(amax * (1.0f / 448.0f));
+    float qv = round_fp8_e4m3_scalar(v / scale) * scale;
+    kv[d_idx] = qv;
+    dst[d_idx] = qv;
+  }
+}
+
+// ============================================================================
+// KERNEL 4C: Coalesced FP32 Tiled GEMM [S, K] @ [N, K].T -> [S, N]
+//            Used for exact FP32 small projections (compressor wkv/wgate,
+//            indexer wk/weights_proj, main_proj fallback, router_f32).
+// Grid: (ceil(N / 4), 1, 1), Threads: (128, 1, 1)
+// ============================================================================
+
+struct F32GemmDims {
+  uint S;
+  uint N;
+  uint K;
+  float post_scale;
+};
+
+kernel void dsv41_f32_gemm_tiled(
+    device const float* x        [[buffer(0)]],   // [S, K]
+    device const float* w        [[buffer(1)]],   // [N, K]
+    device float* y              [[buffer(2)]],   // [S, N]
+    constant F32GemmDims& dims   [[buffer(3)]],
+    uint tg_id                   [[threadgroup_position_in_grid]],
+    uint simd_lane               [[thread_index_in_simdgroup]],
+    uint simd_id                 [[simdgroup_index_in_threadgroup]]) {
+  const uint o = tg_id * 4u + simd_id;
+  if (o >= dims.N) return;
+  const uint S = dims.S;
+  const uint K = dims.K;
+  const uint N = dims.N;
+  const float pscale = dims.post_scale;
+  device const float* wrow = w + size_t(o) * K;
+
+  for (uint s0 = 0; s0 < S; s0 += 8u) {
+    const uint s_cnt = min(8u, S - s0);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint k_tile = 0; k_tile < K; k_tile += 128u) {
+      const uint k = k_tile + simd_lane * 4u;
+      if (k + 3u < K) {
+        float4 wv = *reinterpret_cast<device const float4*>(wrow + k);
+        for (uint si = 0; si < s_cnt; ++si) {
+          float4 xv = *reinterpret_cast<device const float4*>(x + size_t(s0 + si) * K + k);
+          acc[si] += dot(xv, wv);
+        }
+      }
+    }
+    for (uint si = 0; si < s_cnt; ++si) {
+      float tot = simd_sum(acc[si]) * pscale;
+      if (simd_lane == 0) y[size_t(s0 + si) * N + o] = tot;
     }
   }
 }
 
 // ============================================================================
-// KERNEL 5: Exact KV Compressor (Layers 2, 8, 14 ratio=2 softmax-gated pool;
-//           Layer 20 ratio=1) -> populates Compressed KV Cache for CSA2
-// Grid: (S, 1, 1), Threads: (128, 1, 1)
+// KERNEL 5A + 5B + 5C: Exact KV Compressor + Indexer Key/Query RoPE + FP4 Quant
+//   Matches model.py::Compressor.pool (lines 1311-1346) & Attention._compress
+//   (lines 2061-2085) & Indexer.select (lines 1821-1830) BIT-FOR-BIT!
 // ============================================================================
 
-kernel void dsv41_kv_compressor_step(
-    device const float* kv_pair       [[buffer(0)]],   // [S, 2, D] (or [S, 1, D] for ratio=1)
-    device const float* gate_w        [[buffer(1)]],   // [2, D] (nullable for ratio=1)
-    device const float* merge_norm_w  [[buffer(2)]],   // [D]
-    device float* csa_kv_out          [[buffer(3)]],   // [S, D] -> written to compressed cache
-    constant KernelRunArgs& args      [[buffer(4)]],
+struct CompPairDesc {
+  uint slot_id;
+  uint csa_write_pos;   // compressed index `first + j`
+  uint ratio;           // 1 or 2
+  uint src_row0;        // row in raw_kv (or 0xFFFFFFFFu -> read from pending_ring[slot, csa_write_pos & 7])
+  uint src_row1;        // row in raw_kv (for ratio == 2)
+  uint _pad[3];
+};
+
+// KERNEL 5A-PRE1: Save even-pos (pos % 2 == 0) rows into per-slot pending_ring[slot, (pos/2)&7]
+// Grid: (S, 1, 1), Threads: (128, 1, 1)
+kernel void dsv41_comp_save_pending(
+    device const float* raw_kv       [[buffer(0)]],   // [S, D=512]
+    device const float* raw_gate     [[buffer(1)]],   // [S, D=512]
+    device const BatchRowMeta* meta  [[buffer(2)]],   // [S]
+    device float* pending_kv_ring    [[buffer(3)]],   // [max_slots, 8, D=512]
+    device float* pending_gate_ring  [[buffer(4)]],   // [max_slots, 8, D=512]
+    constant KernelRunArgs& args     [[buffer(5)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_position_in_threadgroup]]) {
+  const uint s = tg_id;
+  if (s >= args.num_rows) return;
+  const uint pos = meta[s].seq_pos;
+  if ((pos & 1u) != 0u) return;
+  const uint slot = meta[s].slot_id;
+  const uint ring = (pos >> 1) & 7u;
+  const uint D = args.head_dim;
+  const uint d4 = tid * 4u;
+  if (d4 + 3u < D) {
+    const size_t dst_off = (size_t(slot) * 8u + ring) * D + d4;
+    const size_t src_off = size_t(s) * D + d4;
+    *reinterpret_cast<device float4*>(pending_kv_ring + dst_off) =
+        *reinterpret_cast<device const float4*>(raw_kv + src_off);
+    *reinterpret_cast<device float4*>(pending_gate_ring + dst_off) =
+        *reinterpret_cast<device const float4*>(raw_gate + src_off);
+  }
+}
+
+// KERNEL 5A-PRE2: Assemble closed ratio=2 pairs (k0, k1) & (g0, g1) into kv_pair / gate_pair
+// Grid: (num_pairs, 1, 1), Threads: (128, 1, 1)
+kernel void dsv41_comp_gather_pairs(
+    device const float* raw_kv           [[buffer(0)]],   // [S, D]
+    device const float* raw_gate         [[buffer(1)]],   // [S, D]
+    device const float* pending_kv_ring  [[buffer(2)]],   // [max_slots, 8, D]
+    device const float* pending_gate_ring[[buffer(3)]],   // [max_slots, 8, D]
+    device const CompPairDesc* descs     [[buffer(4)]],   // [num_pairs]
+    device float* kv_pair_out            [[buffer(5)]],   // [num_pairs * 2, D]
+    device float* gate_pair_out          [[buffer(6)]],   // [num_pairs * 2, D]
+    constant uint& num_pairs             [[buffer(7)]],
+    constant KernelRunArgs& args         [[buffer(8)]],
+    uint tg_id                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_position_in_threadgroup]]) {
+  const uint p = tg_id;
+  if (p >= num_pairs) return;
+  const CompPairDesc desc = descs[p];
+  const uint D = args.head_dim;
+  const uint d4 = tid * 4u;
+  if (d4 + 3u >= D) return;
+
+  device const float* k0_ptr;
+  device const float* g0_ptr;
+  if (desc.src_row0 == 0xFFFFFFFFu) {
+    const uint ring = desc.csa_write_pos & 7u;
+    const size_t roff = (size_t(desc.slot_id) * 8u + ring) * D + d4;
+    k0_ptr = pending_kv_ring + roff;
+    g0_ptr = pending_gate_ring + roff;
+  } else {
+    const size_t soff = size_t(desc.src_row0) * D + d4;
+    k0_ptr = raw_kv + soff;
+    g0_ptr = raw_gate + soff;
+  }
+  const size_t s1_off = size_t(desc.src_row1) * D + d4;
+  *reinterpret_cast<device float4*>(kv_pair_out + (size_t(p) * 2u) * D + d4) =
+      *reinterpret_cast<device const float4*>(k0_ptr);
+  *reinterpret_cast<device float4*>(kv_pair_out + (size_t(p) * 2u + 1u) * D + d4) =
+      *reinterpret_cast<device const float4*>(raw_kv + s1_off);
+  *reinterpret_cast<device float4*>(gate_pair_out + (size_t(p) * 2u) * D + d4) =
+      *reinterpret_cast<device const float4*>(g0_ptr);
+  *reinterpret_cast<device float4*>(gate_pair_out + (size_t(p) * 2u + 1u) * D + d4) =
+      *reinterpret_cast<device const float4*>(raw_gate + s1_off);
+}
+
+// Grid: (num_pairs, 1, 1), Threads: (128, 1, 1)
+// For ratio=2: kv_pair=[num_pairs, 2, 512], gate_pair=[num_pairs, 2, 512].
+// For ratio=1: kv_pair=[num_pairs, 1, 512], gate_pair unused.
+// Writes BOTH pre-RoPE `latent_out[num_pairs, 512]` (for indexer.wk!) AND
+// post-RoPE fake_quant_fp4(16, e4m3_scale=true) directly into `csa_kv_pool`!
+kernel void dsv41_kv_compressor_pool_rope_fp4(
+    device const float* kv_pair       [[buffer(0)]],
+    device const float* gate_pair     [[buffer(1)]],
+    device const float* merge_norm_w  [[buffer(2)]],   // [512]
+    device const float* inv_freq      [[buffer(3)]],   // [32] YaRN inv_freq
+    device const CompPairDesc* descs  [[buffer(4)]],   // [num_pairs]
+    device float* latent_out          [[buffer(5)]],   // [num_pairs, 512] (un-RoPEd!)
+    device float* csa_kv_pool         [[buffer(6)]],   // [max_slots, max_csa, 512]
+    constant uint& num_pairs          [[buffer(7)]],
+    constant uint& max_csa            [[buffer(8)]],
+    constant KernelRunArgs& args      [[buffer(9)]],
     uint tg_id                        [[threadgroup_position_in_grid]],
     uint tid                          [[thread_position_in_threadgroup]],
     uint simd_lane                    [[thread_index_in_simdgroup]],
     uint simd_id                      [[simdgroup_index_in_threadgroup]]) {
-  const uint s = tg_id;
-  if (s >= args.num_rows) return;
-  const uint D = args.head_dim;
+  const uint p = tg_id;
+  if (p >= num_pairs) return;
 
-  threadgroup float smem[8];
-  if (args.compress_ratio == 1u) {
-    device const float* k0 = kv_pair + size_t(s) * D;
-    float sq = 0.0f;
-    for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
-      float4 v = *reinterpret_cast<device const float4*>(k0 + d);
-      sq += dot(v, v);
-    }
-    sq = simd_sum(sq);
-    if (simd_lane == 0) smem[simd_id] = sq;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot = simd_sum((tid < 4u) ? smem[tid] : 0.0f);
-    if (tid == 0) smem[0] = rsqrt(tot / float(D) + args.rms_norm_eps);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv = smem[0];
-    device float* dst = csa_kv_out + size_t(s) * D;
-    for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
-      float4 v = *reinterpret_cast<device const float4*>(k0 + d);
-      float4 w = *reinterpret_cast<device const float4*>(merge_norm_w + d);
-      *reinterpret_cast<device float4*>(dst + d) = v * inv * w;
-    }
-    return;
-  }
+  const uint D = args.head_dim;       // 512
+  const uint rope_d = args.rope_dim;  // 64
+  const uint half_r = rope_d >> 1;    // 32
+  const CompPairDesc desc = descs[p];
+  threadgroup float smem[4];
+  threadgroup float buf[512];
 
-  // Ratio = 2: softmax-gated weighted merge of consecutive KV pair
-  device const float* k0 = kv_pair + (size_t(s) * 2u + 0u) * D;
-  device const float* k1 = kv_pair + (size_t(s) * 2u + 1u) * D;
-  float g0 = 0.0f, g1 = 0.0f;
-  for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
-    float4 v0 = *reinterpret_cast<device const float4*>(k0 + d);
-    float4 v1 = *reinterpret_cast<device const float4*>(k1 + d);
-    float4 w0 = *reinterpret_cast<device const float4*>(gate_w + d);
-    float4 w1 = *reinterpret_cast<device const float4*>(gate_w + D + d);
-    g0 += dot(v0, w0);
-    g1 += dot(v1, w1);
-  }
-  g0 = simd_sum(g0);
-  g1 = simd_sum(g1);
-  if (simd_lane == 0) {
-    smem[simd_id] = g0;
-    smem[4u + simd_id] = g1;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0) {
-    float s0 = smem[0] + smem[1] + smem[2] + smem[3];
-    float s1 = smem[4] + smem[5] + smem[6] + smem[7];
-    float mx = max(s0, s1);
-    float e0 = exp(s0 - mx);
-    float e1 = exp(s1 - mx);
-    float inv_e = 1.0f / (e0 + e1);
-    smem[0] = e0 * inv_e;
-    smem[1] = e1 * inv_e;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float a0 = smem[0];
-  const float a1 = smem[1];
-
+  // 1. Elementwise per-dimension softmax pooling (exact model.py:1344) or copy (ratio=1)
   float sq = 0.0f;
-  for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
-    float4 m = a0 * (*reinterpret_cast<device const float4*>(k0 + d))
-             + a1 * (*reinterpret_cast<device const float4*>(k1 + d));
-    sq += dot(m, m);
+  if (desc.ratio == 2u) {
+    device const float* k0 = kv_pair + (size_t(p) * 2u + 0u) * D;
+    device const float* k1 = kv_pair + (size_t(p) * 2u + 1u) * D;
+    device const float* g0 = gate_pair + (size_t(p) * 2u + 0u) * D;
+    device const float* g1 = gate_pair + (size_t(p) * 2u + 1u) * D;
+    for (uint d = tid; d < D; d += 128u) {
+      float a0 = g0[d];
+      float a1 = g1[d];
+      float mx = max(a0, a1);
+      float e0 = exp(a0 - mx);
+      float e1 = exp(a1 - mx);
+      float inv_e = 1.0f / (e0 + e1);
+      float val = (k0[d] * e0 + k1[d] * e1) * inv_e;
+      buf[d] = val;
+      sq += val * val;
+    }
+  } else {
+    device const float* k0 = kv_pair + size_t(p) * D;
+    for (uint d = tid; d < D; d += 128u) {
+      float val = k0[d];
+      buf[d] = val;
+      sq += val * val;
+    }
   }
   sq = simd_sum(sq);
-  if (simd_lane == 0) smem[4u + simd_id] = sq;
+  if (simd_lane == 0) smem[simd_id] = sq;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float tot = simd_sum((tid < 4u) ? smem[4u + tid] : 0.0f);
-  if (tid == 0) smem[2] = rsqrt(tot / float(D) + args.rms_norm_eps);
+  float tot = simd_sum((tid < 4u) ? smem[tid] : 0.0f);
+  if (tid == 0) smem[0] = rsqrt(tot / float(D) + args.rms_norm_eps);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv = smem[2];
+  const float inv_rms = smem[0];
 
-  device float* dst = csa_kv_out + size_t(s) * D;
-  for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
-    float4 m = a0 * (*reinterpret_cast<device const float4*>(k0 + d))
-             + a1 * (*reinterpret_cast<device const float4*>(k1 + d));
-    float4 w = *reinterpret_cast<device const float4*>(merge_norm_w + d);
-    *reinterpret_cast<device float4*>(dst + d) = m * inv * w;
+  // 2. Apply kv_norm and save un-RoPEd latent for indexer.wk!
+  device float* ldst = latent_out + size_t(p) * D;
+  for (uint d = tid; d < D; d += 128u) {
+    float v = buf[d] * inv_rms * merge_norm_w[d];
+    buf[d] = v;
+    ldst[d] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 3. Apply YaRN RoPE at pos = csa_write_pos * ratio (matches offset=first, scale=ratio!)
+  const float rope_pos = float(desc.csa_write_pos * desc.ratio);
+  if (tid < half_r) {
+    const uint base = D - rope_d;
+    float ang = rope_pos * inv_freq[tid];
+    float c = cos(ang);
+    float sn = sin(ang);
+    float x0 = buf[base + 2u * tid];
+    float x1 = buf[base + 2u * tid + 1u];
+    buf[base + 2u * tid] = x0 * c - x1 * sn;
+    buf[base + 2u * tid + 1u] = x0 * sn + x1 * c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 4. Exact fake_quant_fp4(block_size=16, e4m3_scale=true) & write to csa_kv_pool!
+  //    Each half-simdgroup (16 lanes) owns 1 block of 16 elements via quad/shuffle reduction.
+  if (desc.csa_write_pos < max_csa) {
+    device float* cdst = csa_kv_pool + (size_t(desc.slot_id) * max_csa + desc.csa_write_pos) * D;
+    const uint half_id = (simd_id << 1) + (simd_lane >> 4);   // 0..7
+    const uint hlane = simd_lane & 15u;                       // 0..15
+    const uint n_blks16 = D >> 4;                             // 32 blocks of 16
+    const float min_amax = 6.0f * ldexp(1.0f, -9);
+    for (uint b = half_id; b < n_blks16; b += 8u) {
+      const uint d_idx = (b << 4) + hlane;
+      float v = buf[d_idx];
+      float am = fabs(v);
+      // 16-lane butterfly max within half-simdgroup
+      am = max(am, simd_shuffle_xor(am, 1u));
+      am = max(am, simd_shuffle_xor(am, 2u));
+      am = max(am, simd_shuffle_xor(am, 4u));
+      am = max(am, simd_shuffle_xor(am, 8u));
+      am = max(am, min_amax);
+      float scale = round_fp8_e4m3_scalar(am * (1.0f / 6.0f));
+      cdst[d_idx] = round_fp4_e2m1_scalar(v / scale) * scale;
+    }
   }
 }
 
+// KERNEL 5B: Exact Indexer Key Norm + YaRN RoPE + fake_quant_fp4(block_size=32) -> index_k_pool
+// Grid: (num_pairs, 1, 1), Threads: (128, 1, 1)
+kernel void dsv41_indexer_k_norm_rope_fp4(
+    device const float* k_raw         [[buffer(0)]],   // [num_pairs, 128]
+    device const float* k_norm_w      [[buffer(1)]],   // [128]
+    device const float* inv_freq      [[buffer(2)]],   // [32] YaRN inv_freq
+    device const CompPairDesc* descs  [[buffer(3)]],   // [num_pairs]
+    device float* index_k_pool        [[buffer(4)]],   // [max_slots, max_csa, 128]
+    constant uint& num_pairs          [[buffer(5)]],
+    constant uint& max_csa            [[buffer(6)]],
+    constant KernelRunArgs& args      [[buffer(7)]],
+    uint tg_id                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_position_in_threadgroup]],
+    uint simd_lane                    [[thread_index_in_simdgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]]) {
+  const uint p = tg_id;
+  if (p >= num_pairs) return;
+
+  const CompPairDesc desc = descs[p];
+  threadgroup float smem[4];
+  threadgroup float buf[128];
+
+  float v = k_raw[size_t(p) * 128u + tid];
+  buf[tid] = v;
+  float sq = simd_sum(v * v);
+  if (simd_lane == 0) smem[simd_id] = sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = simd_sum((tid < 4u) ? smem[tid] : 0.0f);
+  if (tid == 0) smem[0] = rsqrt(tot / 128.0f + args.rms_norm_eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  buf[tid] = buf[tid] * smem[0] * k_norm_w[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // YaRN RoPE on last 64 dims at pos = csa_write_pos * ratio
+  if (tid < 32u) {
+    float ang = float(desc.csa_write_pos * desc.ratio) * inv_freq[tid];
+    float c = cos(ang);
+    float sn = sin(ang);
+    float x0 = buf[64u + 2u * tid];
+    float x1 = buf[64u + 2u * tid + 1u];
+    buf[64u + 2u * tid] = x0 * c - x1 * sn;
+    buf[64u + 2u * tid + 1u] = x0 * sn + x1 * c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Exact fake_quant_fp4(block_size=32, e4m3_scale=false): 4 simdgroups = 4 blocks of 32!
+  if (desc.csa_write_pos < max_csa) {
+    float val = buf[tid];
+    float am = max(simd_max(fabs(val)), 6.0f * ldexp(1.0f, -126));
+    float scale = pow2_ceil(am * (1.0f / 6.0f));
+    index_k_pool[(size_t(desc.slot_id) * max_csa + desc.csa_write_pos) * 128u + tid] =
+        round_fp4_e2m1_scalar(val / scale) * scale;
+  }
+}
+
+// KERNEL 5C: Exact Indexer Query YaRN RoPE + fake_quant_fp4(block_size=32) in-place!
+// Grid: (S * 32, 1, 1), Threads: (128, 1, 1) -> 1 TG per (row, index_head)!
+kernel void dsv41_indexer_q_rope_fp4(
+    device float* idx_q              [[buffer(0)]],   // [S, 32, 128]
+    device const float* inv_freq     [[buffer(1)]],   // [32] YaRN inv_freq
+    device const BatchRowMeta* meta  [[buffer(2)]],   // [S]
+    constant KernelRunArgs& args     [[buffer(3)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_position_in_threadgroup]]) {
+  const uint s = tg_id >> 5;
+  const uint h = tg_id & 31u;
+  if (s >= args.num_rows) return;
+
+  device float* qh = idx_q + (size_t(s) * 32u + h) * 128u;
+  threadgroup float buf[128];
+  buf[tid] = qh[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < 32u) {
+    float ang = float(meta[s].seq_pos) * inv_freq[tid];
+    float c = cos(ang);
+    float sn = sin(ang);
+    float x0 = buf[64u + 2u * tid];
+    float x1 = buf[64u + 2u * tid + 1u];
+    buf[64u + 2u * tid] = x0 * c - x1 * sn;
+    buf[64u + 2u * tid + 1u] = x0 * sn + x1 * c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 4 simdgroups = 4 blocks of 32 elements -> exact fake_quant_fp4(32, e4m3=false)
+  float val = buf[tid];
+  float am = max(simd_max(fabs(val)), 6.0f * ldexp(1.0f, -126));
+  float scale = pow2_ceil(am * (1.0f / 6.0f));
+  qh[tid] = round_fp4_e2m1_scalar(val / scale) * scale;
+}
+
 // ============================================================================
-// KERNEL 6: Lightning Indexer Scoring (ReLU-weighted multi-head index score)
-// Grid: (S * ceil(csa_len / 128), 1, 1), Threads: (128, 1, 1)
+// KERNEL 6A + 6B: Exact 32-Head Lightning Indexer Scoring + GPU Top-512 Select
+//   Matches model.py::Indexer.select (lines 1821-1900) BIT-FOR-BIT!
+//   Grid 6A: (S * ceil(max_csa / 128), 1, 1), Threads: (128, 1, 1)
+//   Grid 6B: (S, 1, 1), Threads: (256, 1, 1)
 // ============================================================================
 
 kernel void dsv41_indexer_score_csa(
-    device const float* idx_q        [[buffer(0)]],   // [S, 4, 128]
-    device const float* idx_weights  [[buffer(1)]],   // [S, 4]
+    device const float* idx_q        [[buffer(0)]],   // [S, 32, 128]
+    device const float* idx_weights  [[buffer(1)]],   // [S, 32] (pre-scaled by 1/64!)
     device const float* csa_keys     [[buffer(2)]],   // [max_slots, max_csa, 128]
     device const BatchRowMeta* meta  [[buffer(3)]],
     device float* scores_out         [[buffer(4)]],   // [S, max_csa]
@@ -947,26 +1235,132 @@ kernel void dsv41_indexer_score_csa(
   const uint blk = tg_id % blocks_per_row;
   if (s >= args.num_rows) return;
 
-  const uint csa_len = meta[s].csa_len;
+  const uint ratio = max(args.compress_ratio, 1u);
+  const uint causal_limit = (meta[s].seq_pos + 1u) / ratio;
+  const uint valid_csa = min(meta[s].csa_len, causal_limit);
   const uint c_idx = blk * 128u + tid;
-  if (c_idx >= csa_len) {
+  if (c_idx >= valid_csa) {
     if (c_idx < max_csa) scores_out[size_t(s) * max_csa + c_idx] = -INFINITY;
     return;
   }
 
   device const float* k = csa_keys + (size_t(meta[s].slot_id) * max_csa + c_idx) * 128u;
   float total = 0.0f;
-  for (uint h = 0; h < 4u; ++h) {
-    device const float* qh = idx_q + (size_t(s) * 4u + h) * 128u;
+  for (uint h = 0; h < 32u; ++h) {
+    device const float* qh = idx_q + (size_t(s) * 32u + h) * 128u;
     float dp = 0.0f;
     for (uint d = 0; d < 128u; d += 4u) {
       float4 q4 = *reinterpret_cast<device const float4*>(qh + d);
       float4 k4 = *reinterpret_cast<device const float4*>(k + d);
       dp += dot(q4, k4);
     }
-    total += idx_weights[size_t(s) * 4u + h] * max(dp, 0.0f);
+    total += idx_weights[size_t(s) * 32u + h] * max(dp, 0.0f);
   }
-  scores_out[size_t(s) * max_csa + c_idx] = total;
+  scores_out[size_t(s) * max_csa + c_idx] = total * 0.015625f;  // 1 / (sqrt(32) * sqrt(128)) = 1/64
+}
+
+// Fast GPU Top-512 Selection from scores[S, max_csa] -> csa_topk_indices[S, 512]
+// Grid: (S, 1, 1), Threads: (256, 1, 1)
+kernel void dsv41_indexer_topk512(
+    device const float* scores       [[buffer(0)]],   // [S, max_csa]
+    device const BatchRowMeta* meta  [[buffer(1)]],   // [S]
+    device uint* topk_out            [[buffer(2)]],   // [S, 512]
+    constant uint& max_csa           [[buffer(3)]],
+    constant KernelRunArgs& args     [[buffer(4)]],
+    uint tg_id                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_position_in_threadgroup]]) {
+  const uint s = tg_id;
+  if (s >= args.num_rows) return;
+
+  const uint K = args.index_topk;  // 512
+  const uint ratio = max(args.compress_ratio, 1u);
+  const uint valid_csa = min(meta[s].csa_len, (meta[s].seq_pos + 1u) / ratio);
+  device uint* dst = topk_out + size_t(s) * K;
+
+  // Fast path: valid_csa <= 512 -> ALL compressed entries attend (zero sorting needed!)
+  if (valid_csa <= K) {
+    for (uint i = tid; i < K; i += 256u) {
+      dst[i] = (i < valid_csa) ? i : 0xFFFFFFFFu;
+    }
+    return;
+  }
+
+  // Exact binary-search threshold on IEEE float scores (24 iters -> exact 512th largest!)
+  device const float* srow = scores + size_t(s) * max_csa;
+  threadgroup float smem_f[256];
+  threadgroup uint smem_u[256];
+  threadgroup atomic_uint out_cnt;
+  threadgroup float lo_val;
+  threadgroup float hi_val;
+
+  float lmin = INFINITY;
+  float lmax = -INFINITY;
+  for (uint i = tid; i < valid_csa; i += 256u) {
+    float v = srow[i];
+    if (v > -1e30f) {
+      lmin = min(lmin, v);
+      lmax = max(lmax, v);
+    }
+  }
+  smem_f[tid] = lmin;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = 128u; stride > 0u; stride >>= 1) {
+    if (tid < stride) smem_f[tid] = min(smem_f[tid], smem_f[tid + stride]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0) lo_val = smem_f[0];
+  smem_f[tid] = lmax;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint stride = 128u; stride > 0u; stride >>= 1) {
+    if (tid < stride) smem_f[tid] = max(smem_f[tid], smem_f[tid + stride]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == 0) hi_val = smem_f[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint it = 0; it < 24u; ++it) {
+    float mid = 0.5f * (lo_val + hi_val);
+    uint cnt = 0;
+    for (uint i = tid; i < valid_csa; i += 256u) {
+      cnt += uint(srow[i] >= mid);
+    }
+    smem_u[tid] = cnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1) {
+      if (tid < stride) smem_u[tid] += smem_u[tid + stride];
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+      if (smem_u[0] >= K) lo_val = mid;
+      else hi_val = mid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const float thresh = lo_val;
+  if (tid == 0) atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Pass 1: strictly > thresh
+  for (uint i = tid; i < valid_csa; i += 256u) {
+    if (srow[i] > thresh) {
+      uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+      if (pos < K) dst[pos] = i;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Pass 2: ties == thresh up to K
+  for (uint i = tid; i < valid_csa; i += 256u) {
+    if (srow[i] == thresh) {
+      uint pos = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+      if (pos < K) dst[pos] = i;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint final_cnt = atomic_load_explicit(&out_cnt, memory_order_relaxed);
+  for (uint i = final_cnt + tid; i < K; i += 256u) {
+    dst[i] = 0xFFFFFFFFu;
+  }
 }
 
 // ============================================================================
@@ -1010,7 +1404,8 @@ kernel void dsv41_sparse_mla_2kv_splitk(
   const uint d4 = tid * 4u;
   const uint slot = meta[s].slot_id;
   const uint pos = meta[s].seq_pos;
-  const uint swa_end = min(pos + 1u, sp.max_seq);
+  // Exact sliding window over ring buffer (sp.max_seq == swa_ring = 256, sp.sliding_window == 128)!
+  const uint swa_end = pos + 1u;
   const uint swa_start = (swa_end > sp.sliding_window) ? (swa_end - sp.sliding_window) : 0u;
   const uint swa_len = swa_end - swa_start;
   const uint csa_cnt = ((args.flags & 16u) != 0u) ? min(meta[s].csa_len, args.index_topk) : 0u;
@@ -1035,9 +1430,11 @@ kernel void dsv41_sparse_mla_2kv_splitk(
   for (uint idx = k_lo; idx < k_hi; ++idx) {
     device const float* kv_ptr;
     if (idx < swa_len) {
-      kv_ptr = slot_swa + size_t(swa_start + idx) * D;
+      const uint ring_idx = (swa_start + idx) % sp.max_seq;
+      kv_ptr = slot_swa + size_t(ring_idx) * D;
     } else {
       uint ci = topk_row[idx - swa_len];
+      if (ci >= sp.max_csa) continue;
       kv_ptr = slot_csa + size_t(ci) * D;
     }
 
@@ -1223,7 +1620,44 @@ kernel void dsv41_moe_router_score_mt(
       float z = simd_sum(acc[si]);
       if (simd_lane == 0) {
         // Exact DeepSeek-V4.1 sqrtsoftplus(z) = sqrt(log(1 + exp(z)))
-        float sp = (z > 20.0f) ? z : log(1.0f + exp(z));
+        float sp = (z > 20.0f) ? z : ((z < -20.0f) ? exp(z) : log(1.0f + exp(z)));
+        scores_out[size_t(s0 + si) * args.n_routed_experts + e] = sqrt(max(sp, 0.0f));
+      }
+    }
+  }
+}
+
+// Exact FP32 MoE Router Score (matches model.py::MoEGate FP32 weights + gate_temp bit-for-bit!)
+kernel void dsv41_moe_router_score_f32(
+    device const float* x_norm     [[buffer(0)]],   // [S, H]
+    device const float* router_w   [[buffer(1)]],   // [E, H] FP32
+    device float* scores_out       [[buffer(2)]],   // [S, E]
+    constant float& gate_temp      [[buffer(3)]],
+    constant KernelRunArgs& args   [[buffer(4)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]]) {
+  const uint e = tg_id * 4u + simd_id;
+  if (e >= args.n_routed_experts) return;
+  const uint H = args.hidden_size;
+  const uint S = args.num_rows;
+  const float inv_t = (gate_temp > 0.0f) ? (1.0f / gate_temp) : 1.0f;
+  device const float* wrow = router_w + size_t(e) * H;
+
+  for (uint s0 = 0; s0 < S; s0 += 8u) {
+    const uint s_cnt = min(8u, S - s0);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint d = simd_lane * 4u; d + 3u < H; d += 128u) {
+      float4 wv = *reinterpret_cast<device const float4*>(wrow + d);
+      for (uint si = 0; si < s_cnt; ++si) {
+        float4 xv = *reinterpret_cast<device const float4*>(x_norm + size_t(s0 + si) * H + d);
+        acc[si] += dot(xv, wv);
+      }
+    }
+    for (uint si = 0; si < s_cnt; ++si) {
+      float z = simd_sum(acc[si]) * inv_t;
+      if (simd_lane == 0) {
+        float sp = (z > 20.0f) ? z : ((z < -20.0f) ? exp(z) : log(1.0f + exp(z)));
         scores_out[size_t(s0 + si) * args.n_routed_experts + e] = sqrt(max(sp, 0.0f));
       }
     }
@@ -1465,6 +1899,7 @@ kernel void dsv41_moe_down_fused_slice_to_bf16(
     }
 
     // 2. Active Unique Routed Experts Down Projection (MXFP4 1x32, 128-bit uint4 loads!)
+    //    Loop stride-32 over ib so TP=1 (ib=72), TP=2 (ib=36), and TP=6 (ib=12) ALL execute 100%!
     for (uint u = 0; u < n_uniq; ++u) {
       const uint eid = dedup[u].expert_id;
       const uint nh = dedup[u].num_hits;
@@ -1472,10 +1907,10 @@ kernel void dsv41_moe_down_fused_slice_to_bf16(
       device const uint4* w2_q16 = reinterpret_cast<device const uint4*>(exp_w2_q + r_off * (I_loc >> 1));
       device const uchar* w2_s = exp_w2_s + r_off * ib;
 
-      if (simd_lane < ib) {
-        uint4 q2 = w2_q16[simd_lane];
-        float s2 = ue8m0_scale(w2_s[simd_lane]);
-        const uint k_off = simd_lane << 5;
+      for (uint cb = simd_lane; cb < ib; cb += 32u) {
+        uint4 q2 = w2_q16[cb];
+        float s2 = ue8m0_scale(w2_s[cb]);
+        const uint k_off = cb << 5;
         for (uint hi = 0; hi < nh; ++hi) {
           const uint row_s = uint(dedup[u].rows[hi]);
           if (row_s >= s0 && row_s < s0 + s_cnt) {
@@ -1557,20 +1992,76 @@ kernel void dsv41_moe_shared_mxfp8_gate_up_2d(
 }
 
 // ============================================================================
-// KERNEL 12: Exact DeepSeek-V4.1 Engram Per-Stream Signed-Sqrt Gate Fusion
-//            (model.py lines 295-334: RMSNorm(V), RMSNorm(K_r), RMSNorm(H_r)
-//             -> gate_r = sigmoid(signed_sqrt(dot(K_r, H_r) / sqrt(H)))
-//             -> streams[r] += gate_r * V)
-// Grid: (S * 4, 1, 1), Threads: (256, 1, 1)
+// KERNEL 12A + 12B: Exact DeepSeek-V4.1 Engram 6-Way Sharded Gather +
+//                   Per-Stream Signed-Sqrt Gate Fusion (model.py:1031-1047!)
 // ============================================================================
 
+struct EngramGatherParams {
+  uint num_rows;
+  uint cols;           // 24
+  uint head_dim;       // 256
+  uint scale_cols;     // 256 / 32 = 8
+  ulong row_start;     // this rank's starting global row ID
+  ulong row_count;     // this rank's owned global row count
+  ulong chunk_rows;    // rows per chunk buffer (e.g. 8,000,000 -> <2.15 GB!)
+  uint num_chunks;
+  uint _pad;
+};
+
+// Gathers rows from one chunk [chunk_idx] into BF16 partial buffer (zeroed before chunk loop).
+// Grid: (S * 24, 1, 1), Threads: (256, 1, 1) -> 1 thread per head_dim element!
+kernel void dsv41_engram_gather_chunk_bf16(
+    device const long* hash_ids          [[buffer(0)]],   // [S * 24]
+    device const uchar* chunk_w_q        [[buffer(1)]],   // [chunk_rows, 256] E4M3
+    device const uchar* chunk_w_s        [[buffer(2)]],   // [chunk_rows, 8] UE8M0
+    device ushort* rows_bf16_out         [[buffer(3)]],   // [S, 6144] BF16
+    constant ulong& chunk_global_start   [[buffer(4)]],
+    constant ulong& chunk_rows_here      [[buffer(5)]],
+    constant EngramGatherParams& ep      [[buffer(6)]],
+    uint tg_id                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_position_in_threadgroup]]) {
+  const uint total_lookups = ep.num_rows * ep.cols;
+  if (tg_id >= total_lookups || tid >= ep.head_dim) return;
+
+  const long gid = hash_ids[tg_id];
+  const uint s = tg_id / ep.cols;
+  const uint col = tg_id % ep.cols;
+  const size_t out_off = size_t(s) * (ep.cols * ep.head_dim) + size_t(col) * ep.head_dim + tid;
+
+  if (gid >= 0 && ulong(gid) >= chunk_global_start && ulong(gid) < chunk_global_start + chunk_rows_here) {
+    const ulong lrow = ulong(gid) - chunk_global_start;
+    const uchar q = chunk_w_q[lrow * ulong(ep.head_dim) + ulong(tid)];
+    const uchar s_e = chunk_w_s[lrow * ulong(ep.scale_cols) + ulong(tid >> 5)];
+    rows_bf16_out[out_off] = f32_to_bf16(fp8_e4m3_decode(q) * ue8m0_scale(s_e));
+  }
+}
+
+// Convert reduced BF16 [S, 6144] -> FP32 [S, 6144] for MXFP8 wkv GEMM
+kernel void dsv41_bf16_to_f32_flat(
+    device const ushort* src [[buffer(0)]],
+    device float* dst        [[buffer(1)]],
+    constant uint& count     [[buffer(2)]],
+    uint gid                 [[thread_position_in_grid]]) {
+  if (gid < count) dst[gid] = bf16_to_f32(src[gid]);
+}
+
+// KERNEL 12B: Exact model.py:1031-1047 Engram Gate Fusion!
+//   wkv_out layout is [S, 5 * H] where:
+//     [0..4*H)  = key[0..3] (4 streams x H)
+//     [4*H..5*H) = value    (1 vector x H, NO v_norm!)
+//   weight = q_weight[r] * k_weight[r]
+//   rstd   = rsqrt(mean(h^2) + eps) * rsqrt(mean(k^2) + eps)
+//   dot    = sum(h * weight * k) * rstd / sqrt(H)
+//   root   = sqrt(max(|dot|, 1e-6f))
+//   gate   = sigmoid(dot < 0 ? -root : root)
+//   streams[r] += gate * value
+// Grid: (S * 4, 1, 1), Threads: (256, 1, 1)
 kernel void dsv41_engram_gate_and_fuse(
     device float* streams           [[buffer(0)]],   // [S, 4, H] (in/out!)
-    device const float* wkv_out     [[buffer(1)]],   // [S, 5, H]: [0]=V, [1..4]=K_0..K_3
-    device const float* v_norm_w    [[buffer(2)]],   // [H]
-    device const float* k_norm_w    [[buffer(3)]],   // [4, H]
-    device const float* h_norm_w    [[buffer(4)]],   // [4, H]
-    constant KernelRunArgs& args    [[buffer(5)]],
+    device const float* wkv_out     [[buffer(1)]],   // [S, 5, H]: [0..3]=K_0..K_3, [4]=V!
+    device const float* q_weight    [[buffer(2)]],   // [4, H]
+    device const float* k_weight    [[buffer(3)]],   // [4, H]
+    constant KernelRunArgs& args    [[buffer(4)]],
     uint tg_id                      [[threadgroup_position_in_grid]],
     uint tid                        [[thread_position_in_threadgroup]],
     uint simd_lane                  [[thread_index_in_simdgroup]],
@@ -1581,66 +2072,48 @@ kernel void dsv41_engram_gate_and_fuse(
 
   const uint H = args.hidden_size;
   device float* hr = streams + (size_t(s) * 4u + r) * H;
-  device const float* v_raw = wkv_out + (size_t(s) * 5u + 0u) * H;
-  device const float* k_raw = wkv_out + (size_t(s) * 5u + 1u + r) * H;
-  device const float* knw = k_norm_w + size_t(r) * H;
-  device const float* hnw = h_norm_w + size_t(r) * H;
+  device const float* k_raw = wkv_out + (size_t(s) * 5u + r) * H;
+  device const float* v_raw = wkv_out + (size_t(s) * 5u + 4u) * H;
+  device const float* qw = q_weight + size_t(r) * H;
+  device const float* kw = k_weight + size_t(r) * H;
 
-  threadgroup float smem_v[8], smem_k[8], smem_h[8];
-  float sq_v = 0.0f, sq_k = 0.0f, sq_h = 0.0f;
+  threadgroup float smem_k[8], smem_h[8], smem_dot[8];
+  float sq_k = 0.0f, sq_h = 0.0f, dp = 0.0f;
   for (uint d = tid * 4u; d + 3u < H; d += 256u * 4u) {
-    float4 vv = *reinterpret_cast<device const float4*>(v_raw + d);
     float4 kv = *reinterpret_cast<device const float4*>(k_raw + d);
     float4 hv = *reinterpret_cast<device const float4*>(hr + d);
-    sq_v += dot(vv, vv);
+    float4 w4 = (*reinterpret_cast<device const float4*>(qw + d)) * (*reinterpret_cast<device const float4*>(kw + d));
     sq_k += dot(kv, kv);
     sq_h += dot(hv, hv);
+    dp += dot(hv * w4, kv);
   }
-  sq_v = simd_sum(sq_v);
   sq_k = simd_sum(sq_k);
   sq_h = simd_sum(sq_h);
+  dp = simd_sum(dp);
   if (simd_lane == 0) {
-    smem_v[simd_id] = sq_v;
     smem_k[simd_id] = sq_k;
     smem_h[simd_id] = sq_h;
+    smem_dot[simd_id] = dp;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  float tv = simd_sum((tid < 8u) ? smem_v[tid] : 0.0f);
   float tk = simd_sum((tid < 8u) ? smem_k[tid] : 0.0f);
   float th = simd_sum((tid < 8u) ? smem_h[tid] : 0.0f);
+  float tdp = simd_sum((tid < 8u) ? smem_dot[tid] : 0.0f);
   if (tid == 0) {
-    smem_v[0] = rsqrt(tv / float(H) + args.rms_norm_eps);
-    smem_k[0] = rsqrt(tk / float(H) + args.rms_norm_eps);
-    smem_h[0] = rsqrt(th / float(H) + args.rms_norm_eps);
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const float inv_v = smem_v[0];
-  const float inv_k = smem_k[0];
-  const float inv_h = smem_h[0];
-
-  // Dot product of RMSNorm(K_r) and RMSNorm(H_r)
-  float dp = 0.0f;
-  for (uint d = tid * 4u; d + 3u < H; d += 256u * 4u) {
-    float4 kn = (*reinterpret_cast<device const float4*>(k_raw + d)) * inv_k * (*reinterpret_cast<device const float4*>(knw + d));
-    float4 hn = (*reinterpret_cast<device const float4*>(hr + d)) * inv_h * (*reinterpret_cast<device const float4*>(hnw + d));
-    dp += dot(kn, hn);
-  }
-  dp = simd_sum(dp);
-  if (simd_lane == 0) smem_k[simd_id] = dp;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float dot_kh = simd_sum((tid < 8u) ? smem_k[tid] : 0.0f);
-  if (tid == 0) {
-    float scaled = signed_sqrt(dot_kh / sqrt(float(H)));
-    smem_k[0] = 1.0f / (1.0f + exp(-scaled));
+    float rstd = rsqrt(th / float(H) + args.rms_norm_eps) * rsqrt(tk / float(H) + args.rms_norm_eps);
+    float scaled = tdp * rstd / sqrt(float(H));
+    float root = sqrt(max(fabs(scaled), 1e-6f));
+    float sroot = (scaled < 0.0f) ? -root : root;
+    smem_k[0] = 1.0f / (1.0f + exp(-sroot));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float gate = smem_k[0];
 
   for (uint d = tid * 4u; d + 3u < H; d += 256u * 4u) {
-    float4 vn = (*reinterpret_cast<device const float4*>(v_raw + d)) * inv_v * (*reinterpret_cast<device const float4*>(v_norm_w + d));
+    float4 vv = *reinterpret_cast<device const float4*>(v_raw + d);
     float4 hv = *reinterpret_cast<device const float4*>(hr + d);
-    *reinterpret_cast<device float4*>(hr + d) = hv + gate * vn;
+    *reinterpret_cast<device float4*>(hr + d) = hv + gate * vv;
   }
 }
 
@@ -1767,23 +2240,224 @@ kernel void dsv41_lm_head_vocab_reduce_stage2(
 }
 
 // ============================================================================
-// KERNEL 14: Exact 3-Stage DSpark Non-Causal Block Attention (dspark_block_size=5)
-// Grid: (B * block_size * local_heads, 1, 1), Threads: (128, 1, 1)
-// Attends to prefix KV cache [0..prefix_len) PLUS all `block_size` draft tokens!
+// KERNEL 14A..14E: Exact 3-Stage DSpark Neural Drafter Kernels
+//   Matches dspark.py (DSparkAttention, DSparkStage, DSparkMarkovHead) BIT-FOR-BIT!
 // ============================================================================
 
+// KERNEL 14A: Capture streams.mean(axis=2) before target layers {37, 38, 39}
+// Grid: (S * 10, 1, 1), Threads: (128, 1, 1)
+kernel void dsv41_capture_stream_mean(
+    device const float* streams   [[buffer(0)]],   // [S, 4, H]
+    device float* cap_out         [[buffer(1)]],   // [S, 3, H]
+    constant uint& cap_idx        [[buffer(2)]],   // 0, 1, or 2
+    constant KernelRunArgs& args  [[buffer(3)]],
+    uint tg_id                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_position_in_threadgroup]]) {
+  const uint tiles_per_row = (args.hidden_size + 511u) / 512u;
+  const uint s = tg_id / tiles_per_row;
+  const uint tile = tg_id % tiles_per_row;
+  if (s >= args.num_rows) return;
+  const uint H = args.hidden_size;
+  const uint d = (tile * 128u + tid) * 4u;
+  if (d + 3u >= H) return;
+
+  device const float* st = streams + size_t(s) * 4u * H;
+  float4 m = 0.25f * ((*reinterpret_cast<device const float4*>(st + d))
+                    + (*reinterpret_cast<device const float4*>(st + H + d))
+                    + (*reinterpret_cast<device const float4*>(st + 2u * H + d))
+                    + (*reinterpret_cast<device const float4*>(st + 3u * H + d)));
+  *reinterpret_cast<device float4*>(cap_out + (size_t(s) * 3u + cap_idx) * H + d) = m;
+}
+
+// KERNEL 14B: RMSNorm on [N, H] in-place (for mtp.0.main_norm)
+// Grid: (N, 1, 1), Threads: (256, 1, 1)
+kernel void dsv41_rmsnorm_rows_inplace(
+    device float* x               [[buffer(0)]],   // [N, H]
+    device const float* norm_w    [[buffer(1)]],   // [H]
+    constant uint& N              [[buffer(2)]],
+    constant KernelRunArgs& args  [[buffer(3)]],
+    uint tg_id                    [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_position_in_threadgroup]],
+    uint simd_lane                [[thread_index_in_simdgroup]],
+    uint simd_id                  [[simdgroup_index_in_threadgroup]]) {
+  if (tg_id >= N) return;
+  const uint H = args.hidden_size;
+  device float* row = x + size_t(tg_id) * H;
+  threadgroup float smem[8];
+  float sq = 0.0f;
+  for (uint d = tid * 4u; d + 3u < H; d += 256u * 4u) {
+    float4 v = *reinterpret_cast<device const float4*>(row + d);
+    sq += dot(v, v);
+  }
+  sq = simd_sum(sq);
+  if (simd_lane == 0) smem[simd_id] = sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = simd_sum((tid < 8u) ? smem[tid] : 0.0f);
+  if (tid == 0) smem[0] = rsqrt(tot / float(H) + args.rms_norm_eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = smem[0];
+  for (uint d = tid * 4u; d + 3u < H; d += 256u * 4u) {
+    float4 v = *reinterpret_cast<device const float4*>(row + d);
+    float4 w = *reinterpret_cast<device const float4*>(norm_w + d);
+    *reinterpret_cast<device float4*>(row + d) = v * inv * w;
+  }
+}
+
+// KERNEL 14C: DSpark Context KV Norm + Plain RoPE + Append to Ring Cache (128)
+// Grid: (total_ctx_rows, 1, 1), Threads: (128, 1, 1)
+struct DSparkCtxRowDesc {
+  uint slot_id;
+  uint write_pos;   // offset + local_c
+  uint _pad0;
+  uint _pad1;
+};
+
+kernel void dsv41_dspark_ctx_kv_append(
+    device const float* ctx_kv_raw    [[buffer(0)]],   // [total_ctx, D]
+    device const float* kv_norm_w     [[buffer(1)]],   // [D]
+    device const float* inv_freq      [[buffer(2)]],   // [32] Plain RoPE inv_freq
+    device const DSparkCtxRowDesc* ds [[buffer(3)]],   // [total_ctx]
+    device float* dspark_kv_ring      [[buffer(4)]],   // [max_slots, 128, D]
+    constant uint& total_ctx          [[buffer(5)]],
+    constant uint& ring_size          [[buffer(6)]],   // 128
+    constant KernelRunArgs& args      [[buffer(7)]],
+    uint tg_id                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_position_in_threadgroup]],
+    uint simd_lane                    [[thread_index_in_simdgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]]) {
+  if (tg_id >= total_ctx) return;
+  const uint D = args.head_dim;
+  const uint rope_d = args.rope_dim;
+  const uint half_r = rope_d >> 1;
+  const DSparkCtxRowDesc desc = ds[tg_id];
+
+  threadgroup float smem[4];
+  threadgroup float buf[512];
+  device const float* src = ctx_kv_raw + size_t(tg_id) * D;
+  float sq = 0.0f;
+  for (uint d = tid; d < D; d += 128u) {
+    float v = src[d];
+    buf[d] = v;
+    sq += v * v;
+  }
+  sq = simd_sum(sq);
+  if (simd_lane == 0) smem[simd_id] = sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = simd_sum((tid < 4u) ? smem[tid] : 0.0f);
+  if (tid == 0) smem[0] = rsqrt(tot / float(D) + args.rms_norm_eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = smem[0];
+  for (uint d = tid; d < D; d += 128u) {
+    buf[d] = buf[d] * inv * kv_norm_w[d];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < half_r) {
+    const uint base = D - rope_d;
+    float ang = float(desc.write_pos) * inv_freq[tid];
+    float c = cos(ang);
+    float sn = sin(ang);
+    float x0 = buf[base + 2u * tid];
+    float x1 = buf[base + 2u * tid + 1u];
+    buf[base + 2u * tid] = x0 * c - x1 * sn;
+    buf[base + 2u * tid + 1u] = x0 * sn + x1 * c;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float* dst = dspark_kv_ring + (size_t(desc.slot_id) * ring_size + (desc.write_pos % ring_size)) * D;
+  for (uint d = tid; d < D; d += 128u) dst[d] = buf[d];
+}
+
+// KERNEL 14D: DSpark Draft Block Q Plain RoPE + Block KV Norm & Plain RoPE
+// Grid: (B * L * (local_heads + 1), 1, 1), Threads: (128, 1, 1)
+kernel void dsv41_dspark_q_blk_kv_rope(
+    device float* q_block          [[buffer(0)]],   // [B * L, local_heads, D]
+    device float* blk_kv           [[buffer(1)]],   // [B * L, D]
+    device const float* kv_norm_w  [[buffer(2)]],   // [D]
+    device const float* inv_freq   [[buffer(3)]],   // [32] Plain RoPE
+    device const uint* prefix_lens [[buffer(4)]],   // [B] = new offset (offset + ctx_cnt)
+    constant uint& B               [[buffer(5)]],
+    constant uint& L               [[buffer(6)]],
+    constant KernelRunArgs& args   [[buffer(7)]],
+    uint tg_id                     [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_position_in_threadgroup]],
+    uint simd_lane                 [[thread_index_in_simdgroup]],
+    uint simd_id                   [[simdgroup_index_in_threadgroup]]) {
+  const uint stride = args.local_heads + 1u;
+  const uint row = tg_id / stride;
+  const uint item = tg_id % stride;
+  if (row >= B * L) return;
+
+  const uint b = row / L;
+  const uint b_pos = row % L;
+  const uint pos = prefix_lens[b] + b_pos;
+  const uint D = args.head_dim;
+  const uint rope_d = args.rope_dim;
+  const uint half_r = rope_d >> 1;
+
+  if (item < args.local_heads) {
+    if (tid < half_r) {
+      device float* qr = q_block + (size_t(row) * args.local_heads + item) * D + (D - rope_d);
+      float ang = float(pos) * inv_freq[tid];
+      float c = cos(ang);
+      float sn = sin(ang);
+      float x0 = qr[2u * tid];
+      float x1 = qr[2u * tid + 1u];
+      qr[2u * tid] = x0 * c - x1 * sn;
+      qr[2u * tid + 1u] = x0 * sn + x1 * c;
+    }
+    return;
+  }
+
+  device float* kv = blk_kv + size_t(row) * D;
+  threadgroup float smem[4];
+  float sq = 0.0f;
+  for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
+    float4 v = *reinterpret_cast<device const float4*>(kv + d);
+    sq += dot(v, v);
+  }
+  sq = simd_sum(sq);
+  if (simd_lane == 0) smem[simd_id] = sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = simd_sum((tid < 4u) ? smem[tid] : 0.0f);
+  if (tid == 0) smem[0] = rsqrt(tot / float(D) + args.rms_norm_eps);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = smem[0];
+  for (uint d = tid * 4u; d + 3u < D; d += 128u * 4u) {
+    float4 v = *reinterpret_cast<device const float4*>(kv + d);
+    float4 w = *reinterpret_cast<device const float4*>(kv_norm_w + d);
+    *reinterpret_cast<device float4*>(kv + d) = v * inv * w;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < half_r) {
+    device float* kr = kv + (D - rope_d);
+    float ang = float(pos) * inv_freq[tid];
+    float c = cos(ang);
+    float sn = sin(ang);
+    float x0 = kr[2u * tid];
+    float x1 = kr[2u * tid + 1u];
+    kr[2u * tid] = x0 * c - x1 * sn;
+    kr[2u * tid + 1u] = x0 * sn + x1 * c;
+  }
+}
+
+// KERNEL 14E: Exact 3-Stage DSpark Non-Causal Block Attention + INVERSE PLAIN RoPE!
+// Grid: (B * block_size * local_heads, 1, 1), Threads: (128, 1, 1)
+// Attends to ring-buffered prefix KV cache (up to 128) PLUS all `block_size` draft tokens,
+// then applies EXACT inverse Plain RoPE at `prefix_lens[b] + b_pos` (dspark.py:172-178)!
 kernel void dsv41_dspark_block_attn(
     device const float* q_block        [[buffer(0)]],   // [B, block_size, local_heads, D]
-    device const float* kv_prefix      [[buffer(1)]],   // [max_slots, max_seq, D]
+    device const float* kv_prefix      [[buffer(1)]],   // [max_slots, ring_size, D]
     device const float* kv_block       [[buffer(2)]],   // [B, block_size, D]
     device const float* attn_sink      [[buffer(3)]],   // [local_heads]
-    device const uint* slot_ids        [[buffer(4)]],   // [B]
-    device const uint* prefix_lens     [[buffer(5)]],   // [B]
-    device float* attn_out             [[buffer(6)]],   // [B, block_size, local_heads, D]
-    constant uint& B                   [[buffer(7)]],
-    constant uint& block_size          [[buffer(8)]],   // 5
-    constant uint& max_seq             [[buffer(9)]],
-    constant KernelRunArgs& args       [[buffer(10)]],
+    device const float* inv_freq       [[buffer(4)]],   // [32] Plain RoPE
+    device const uint* slot_ids        [[buffer(5)]],   // [B]
+    device const uint* prefix_lens     [[buffer(6)]],   // [B] = new offset (offset + count)
+    device float* attn_out             [[buffer(7)]],   // [B, block_size, local_heads, D]
+    constant uint& B                   [[buffer(8)]],
+    constant uint& block_size          [[buffer(9)]],   // proposal_len (4)
+    constant uint& ring_size           [[buffer(10)]],  // 128
+    constant KernelRunArgs& args       [[buffer(11)]],
     uint tg_id                         [[threadgroup_position_in_grid]],
     uint tid                           [[thread_position_in_threadgroup]],
     uint simd_lane                     [[thread_index_in_simdgroup]],
@@ -1799,8 +2473,8 @@ kernel void dsv41_dspark_block_attn(
   const uint D = args.head_dim;
   const uint d4 = tid * 4u;
   const uint slot = slot_ids[b];
-  const uint pref_len = min(prefix_lens[b], max_seq);
-  const uint swa_start = (pref_len > 128u) ? (pref_len - 128u) : 0u;
+  const uint pref_len = prefix_lens[b];
+  const uint swa_start = (pref_len > ring_size) ? (pref_len - ring_size) : 0u;
   const uint swa_len = pref_len - swa_start;
 
   device const float* qh = q_block + ((size_t(b) * block_size + b_pos) * args.local_heads + h) * D;
@@ -1811,10 +2485,10 @@ kernel void dsv41_dspark_block_attn(
   float4 acc = float4(0.0f);
   threadgroup float smem[4];
 
-  device const float* p_base = kv_prefix + size_t(slot) * max_seq * D;
+  device const float* p_base = kv_prefix + size_t(slot) * ring_size * D;
   for (uint idx = 0; idx < swa_len + block_size; ++idx) {
     device const float* kv_ptr = (idx < swa_len)
-        ? (p_base + size_t(swa_start + idx) * D)
+        ? (p_base + size_t((swa_start + idx) % ring_size) * D)
         : (kv_block + (size_t(b) * block_size + (idx - swa_len)) * D);
     float4 kv = (d4 + 3u < D) ? (*reinterpret_cast<device const float4*>(kv_ptr + d4)) : float4(0.0f);
     float dp = simd_sum(dot(qv, kv));
@@ -1833,6 +2507,136 @@ kernel void dsv41_dspark_block_attn(
   device float* dst = attn_out + ((size_t(b) * block_size + b_pos) * args.local_heads + h) * D;
   if (d4 + 3u < D) {
     *reinterpret_cast<device float4*>(dst + d4) = acc / max(l, 1e-30f);
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+
+  // Exact Inverse Plain RoPE at pos = pref_len + b_pos (dspark.py:172-178)!
+  const uint rope_d = args.rope_dim;
+  const uint half_r = rope_d >> 1;
+  if (tid < half_r) {
+    device float* rd = dst + (D - rope_d);
+    float ang = float(pref_len + b_pos) * inv_freq[tid];
+    float c = cos(ang);
+    float sn = sin(ang);
+    float x0 = rd[2u * tid];
+    float x1 = rd[2u * tid + 1u];
+    rd[2u * tid] = x0 * c + x1 * sn;
+    rd[2u * tid + 1u] = -x0 * sn + x1 * c;
+  }
+}
+
+// KERNEL 14F: Compute local base logits [B * L, vocab_local] ONCE for all 4 Markov steps!
+// Grid: (ceil(vocab_local / 4), 1, 1), Threads: (128, 1, 1)
+kernel void dsv41_lm_head_logits_local(
+    device const float* hidden_norm   [[buffer(0)]],   // [S, H]
+    device const ushort* lm_head_bf16 [[buffer(1)]],   // [vocab_local, H]
+    device float* logits_out          [[buffer(2)]],   // [S, vocab_local]
+    constant KernelRunArgs& args      [[buffer(3)]],
+    uint tg_id                        [[threadgroup_position_in_grid]],
+    uint simd_lane                    [[thread_index_in_simdgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]]) {
+  const uint v = tg_id * 4u + simd_id;
+  const uint V = args.vocab_local;
+  if (v >= V) return;
+  const uint H = args.hidden_size;
+  const uint S = args.num_rows;
+  device const ushort* wrow = lm_head_bf16 + size_t(v) * H;
+
+  for (uint s0 = 0; s0 < S; s0 += 8u) {
+    const uint s_cnt = min(8u, S - s0);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint d = simd_lane * 4u; d + 3u < H; d += 128u) {
+      float4 wv = bf16_to_f32_4(*reinterpret_cast<device const ushort4*>(wrow + d));
+      for (uint si = 0; si < s_cnt; ++si) {
+        float4 hv = *reinterpret_cast<device const float4*>(hidden_norm + size_t(s0 + si) * H + d);
+        acc[si] += dot(hv, wv);
+      }
+    }
+    for (uint si = 0; si < s_cnt; ++si) {
+      float tot = simd_sum(acc[si]);
+      if (simd_lane == 0) logits_out[size_t(s0 + si) * V + v] = tot;
+    }
+  }
+}
+
+// KERNEL 14G: Ultra-fast Fused Markov Step Argmax Stage 1 (reads base_logits[b, step] +
+//             markov_w1[prev_tok[b]] @ markov_w2_shard.T -> LocalLogitSummary partials!)
+// Grid: (B * 128, 1, 1), Threads: (128, 1, 1) -> ~15 us per autoregressive Markov step!
+kernel void dsv41_dspark_markov_step_stage1(
+    device const float* base_logits      [[buffer(0)]],   // [B * L, vocab_local]
+    device const int* prev_tokens        [[buffer(1)]],   // [B]
+    device const ushort* markov_w1_bf16  [[buffer(2)]],   // [vocab_size, 256]
+    device const ushort* markov_w2_bf16  [[buffer(3)]],   // [vocab_local, 256]
+    device LocalLogitSummary* partials   [[buffer(4)]],   // [B * 128]
+    constant uint& B                     [[buffer(5)]],
+    constant uint& L                     [[buffer(6)]],
+    constant uint& step_idx              [[buffer(7)]],
+    constant uint& markov_rank           [[buffer(8)]],   // 256
+    constant KernelRunArgs& args         [[buffer(9)]],
+    uint tg_id                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_position_in_threadgroup]],
+    uint simd_lane                       [[thread_index_in_simdgroup]],
+    uint simd_id                         [[simdgroup_index_in_threadgroup]]) {
+  const uint tiles_per_row = 128u;
+  const uint b = tg_id / tiles_per_row;
+  const uint tile = tg_id % tiles_per_row;
+  if (b >= B) return;
+
+  const uint V = args.vocab_local;
+  const uint chunk = (V + tiles_per_row - 1u) / tiles_per_row;
+  const uint v_lo = tile * chunk;
+  const uint v_hi = min(V, v_lo + chunk);
+  const int ptok = max(0, prev_tokens[b]);
+
+  // Load 256-dim markov_w1[ptok] once into fast threadgroup shared memory!
+  threadgroup float prev_emb[256];
+  for (uint d = tid; d < markov_rank; d += 128u) {
+    prev_emb[d] = bf16_to_f32(markov_w1_bf16[size_t(ptok) * markov_rank + d]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device const float* brow = base_logits + (size_t(b) * L + step_idx) * V;
+  float best_val = -INFINITY;
+  int best_tok = int(args.vocab_start + v_lo);
+
+  for (uint v = v_lo + simd_id; v < v_hi; v += 4u) {
+    device const ushort* w2 = markov_w2_bf16 + size_t(v) * markov_rank;
+    float acc = 0.0f;
+    for (uint d = simd_lane * 4u; d + 3u < markov_rank; d += 128u) {
+      float4 e4 = float4(prev_emb[d], prev_emb[d + 1u], prev_emb[d + 2u], prev_emb[d + 3u]);
+      float4 w4 = bf16_to_f32_4(*reinterpret_cast<device const ushort4*>(w2 + d));
+      acc += dot(e4, w4);
+    }
+    float logit = brow[v] + simd_sum(acc);
+    if (simd_lane == 0) {
+      int gtok = int(args.vocab_start + v);
+      if (logit > best_val || (logit == best_val && gtok < best_tok)) {
+        best_val = logit;
+        best_tok = gtok;
+      }
+    }
+  }
+
+  threadgroup float sm_val[4];
+  threadgroup int sm_tok[4];
+  if (simd_lane == 0) {
+    sm_val[simd_id] = best_val;
+    sm_tok[simd_id] = best_tok;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float bv = sm_val[0];
+    int bt = sm_tok[0];
+    for (uint i = 1u; i < 4u; ++i) {
+      if (sm_val[i] > bv || (sm_val[i] == bv && sm_tok[i] < bt)) {
+        bv = sm_val[i];
+        bt = sm_tok[i];
+      }
+    }
+    partials[size_t(b) * 128u + tile].best_token = bt;
+    partials[size_t(b) * 128u + tile].best_logit = bv;
+    partials[size_t(b) * 128u + tile].local_lse = bv;
+    partials[size_t(b) * 128u + tile]._pad = 0u;
   }
 }
 

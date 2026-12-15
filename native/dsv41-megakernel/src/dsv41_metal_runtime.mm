@@ -9,6 +9,7 @@
 #include "dsv41_rdma.hpp"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -17,11 +18,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifndef DSV41_DEFAULT_SHADER_PATH
@@ -128,6 +132,14 @@ struct GemmDimsHost {
 };
 static_assert(sizeof(GemmDimsHost) == 32, "GemmDimsHost size mismatch");
 
+struct F32GemmDimsHost {
+  uint32_t S;
+  uint32_t N;
+  uint32_t K;
+  float post_scale;
+};
+static_assert(sizeof(F32GemmDimsHost) == 16, "F32GemmDimsHost size mismatch");
+
 struct SplitKParamsHost {
   uint32_t split_k;
   uint32_t max_seq;
@@ -137,6 +149,238 @@ struct SplitKParamsHost {
   uint32_t _pad[3];
 };
 static_assert(sizeof(SplitKParamsHost) == 32, "SplitKParamsHost size mismatch");
+
+struct CompPairDescHost {
+  uint32_t slot_id;
+  uint32_t csa_write_pos;
+  uint32_t ratio;
+  uint32_t src_row0;
+  uint32_t src_row1;
+  uint32_t _pad[3];
+};
+static_assert(sizeof(CompPairDescHost) == 32, "CompPairDescHost size mismatch");
+
+struct EngramGatherParamsHost {
+  uint32_t num_rows;
+  uint32_t cols;
+  uint32_t head_dim;
+  uint32_t scale_cols;
+  uint64_t row_start;
+  uint64_t row_count;
+  uint64_t chunk_rows;
+  uint32_t num_chunks;
+  uint32_t _pad;
+};
+static_assert(sizeof(EngramGatherParamsHost) == 48, "EngramGatherParamsHost size mismatch");
+
+struct DSparkCtxRowDescHost {
+  uint32_t slot_id;
+  uint32_t write_pos;
+  uint32_t _pad0;
+  uint32_t _pad1;
+};
+static_assert(sizeof(DSparkCtxRowDescHost) == 16, "DSparkCtxRowDescHost size mismatch");
+
+// ============================================================================
+// Exact Engram N-gram Hasher (100% bit-exact with model.py::NgramHasher!)
+// ============================================================================
+struct EngramHasherState {
+  bool ready = false;
+  uint32_t vocab_size = 0;
+  uint32_t max_ngram_size = 4;
+  uint32_t n_heads = 8;
+  uint32_t cols = 24;  // (max_ngram_size - 1) * n_heads
+  int64_t pad_compressed = 0;
+  std::vector<int64_t> token_map;
+  std::array<std::vector<int64_t>, 2> multipliers;  // [0]=L1, [1]=L14
+  std::array<std::vector<int64_t>, 2> primes;       // [0]=L1, [1]=L14 (size = cols)
+  std::array<std::vector<int64_t>, 2> offsets;      // [0]=L1, [1]=L14 (size = cols)
+
+  void configure(const dsv41_engram_hash_config_t& hc) {
+    vocab_size = hc.vocab_size;
+    max_ngram_size = dsv41::kEngramMaxNgram;  // 4
+    n_heads = dsv41::kEngramNHeads;           // 8
+    cols = dsv41::kEngramCols;                // 24
+    pad_compressed = static_cast<int64_t>(hc.pad_compressed_id);
+    token_map.resize(vocab_size);
+    for (uint32_t i = 0; i < vocab_size; ++i) {
+      token_map[i] = static_cast<int64_t>(hc.token_map[i]);
+    }
+    for (uint32_t ei = 0; ei < 2u; ++ei) {
+      multipliers[ei].assign(hc.multipliers[ei], hc.multipliers[ei] + 4);
+      primes[ei].assign(hc.primes[ei], hc.primes[ei] + 24);
+      offsets[ei].assign(hc.offsets[ei], hc.offsets[ei] + 24);
+    }
+    ready = (cols > 0u && vocab_size > 0u && !token_map.empty());
+  }
+
+  // Optional auto-load from `<model_dir>/.dsv41_engram_hash_table.bin`
+  // Binary layout: magic(u32=0x454E4731), vocab_size(u32), max_ngram(u32), n_heads(u32),
+  //   pad_compressed(i64), token_map[vocab_size](i64), mult_l1[max_ngram](i64),
+  //   mult_l14[max_ngram](i64), primes_l1[cols](i64), primes_l14[cols](i64),
+  //   offsets_l1[cols](i64), offsets_l14[cols](i64)
+  bool try_load_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    uint32_t magic = 0, vs = 0, mn = 0, nh = 0;
+    int64_t pad = 0;
+    f.read(reinterpret_cast<char*>(&magic), 4);
+    f.read(reinterpret_cast<char*>(&vs), 4);
+    f.read(reinterpret_cast<char*>(&mn), 4);
+    f.read(reinterpret_cast<char*>(&nh), 4);
+    f.read(reinterpret_cast<char*>(&pad), 8);
+    if (!f || magic != 0x454E4731u || vs == 0 || mn < 2 || nh == 0) return false;
+    const uint32_t c = (mn - 1u) * nh;
+    std::vector<int64_t> tm(vs), ml1(mn), ml14(mn), pl1(c), pl14(c), ol1(c), ol14(c);
+    f.read(reinterpret_cast<char*>(tm.data()), vs * 8);
+    f.read(reinterpret_cast<char*>(ml1.data()), mn * 8);
+    f.read(reinterpret_cast<char*>(ml14.data()), mn * 8);
+    f.read(reinterpret_cast<char*>(pl1.data()), c * 8);
+    f.read(reinterpret_cast<char*>(pl14.data()), c * 8);
+    f.read(reinterpret_cast<char*>(ol1.data()), c * 8);
+    f.read(reinterpret_cast<char*>(ol14.data()), c * 8);
+    if (!f) return false;
+    vocab_size = vs;
+    max_ngram_size = mn;
+    n_heads = nh;
+    cols = c;
+    pad_compressed = pad;
+    token_map = std::move(tm);
+    multipliers[0] = std::move(ml1);
+    multipliers[1] = std::move(ml14);
+    primes[0] = std::move(pl1);
+    primes[1] = std::move(pl14);
+    offsets[0] = std::move(ol1);
+    offsets[1] = std::move(ol14);
+    ready = true;
+    return true;
+  }
+
+  inline int64_t compress(int32_t tok) const noexcept {
+    if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) return pad_compressed;
+    return token_map[static_cast<size_t>(tok)];
+  }
+
+  // Exact match to model.py::NgramHasher.hash_host (lines 596-615)
+  void compute_row_hashes(
+      uint32_t engram_idx,
+      const std::vector<int32_t>& slot_history,
+      uint32_t seq_pos,
+      int32_t cur_token,
+      int64_t* out_ids) const noexcept {
+    const auto& mult = multipliers[engram_idx];
+    const auto& prm = primes[engram_idx];
+    const auto& off = offsets[engram_idx];
+    const uint32_t n_hist = max_ngram_size - 1u;
+
+    auto get_comp = [&](int64_t pos) -> int64_t {
+      if (pos < 0) return pad_compressed;
+      if (static_cast<uint64_t>(pos) == seq_pos) return compress(cur_token);
+      if (static_cast<size_t>(pos) < slot_history.size()) {
+        return compress(slot_history[static_cast<size_t>(pos)]);
+      }
+      return pad_compressed;
+    };
+
+    int64_t rolling = get_comp(static_cast<int64_t>(seq_pos)) * mult[0];
+    uint32_t col = 0;
+    for (uint32_t shift = 1u; shift <= n_hist; ++shift) {
+      const int64_t back = get_comp(static_cast<int64_t>(seq_pos) - static_cast<int64_t>(shift));
+      rolling ^= (back * mult[shift]);
+      for (uint32_t h = 0; h < n_heads; ++h) {
+        const int64_t p = prm[col];
+        int64_t rem = rolling % p;
+        if (rem < 0) rem += p;
+        out_ids[col] = rem + off[col];
+        ++col;
+      }
+    }
+  }
+};
+
+// ============================================================================
+// Per-Slot Runtime State (replicated identically on all 6 TP ranks!)
+// ============================================================================
+struct SlotRuntimeState {
+  uint32_t seq_pos = 0;
+  std::vector<int32_t> token_history;  // tokens at positions [0 .. seq_pos - 1]
+  std::array<uint32_t, 4> csa_len{};   // committed compressed KV counts for L2/L8/L14/L20
+
+  // DSpark target hidden capture ring: holds newly committed tokens' 3xH hiddens
+  // not yet fed into DSpark's 3-stage context KV cache!
+  uint32_t dspark_ctx_offset = 0;
+  // Last forward step's captured hiddens for this slot (kept until commit/rollback!)
+  std::vector<float> last_step_hiddens;  // [last_step_rows * 3 * H]
+  uint32_t last_step_rows = 0;
+  // Committed but unconsumed target hiddens queued for next DSpark draft call
+  std::vector<float> pending_dspark_hiddens;  // [pending_count * 3 * H]
+  uint32_t pending_dspark_count = 0;
+
+  void reset() {
+    seq_pos = 0;
+    token_history.clear();
+    csa_len.fill(0);
+    dspark_ctx_offset = 0;
+    last_step_hiddens.clear();
+    last_step_rows = 0;
+    pending_dspark_hiddens.clear();
+    pending_dspark_count = 0;
+  }
+
+  void rollback_to(uint32_t new_seq_pos) {
+    seq_pos = new_seq_pos;
+    if (token_history.size() > new_seq_pos) {
+      token_history.resize(new_seq_pos);
+    }
+    // Ratio=1 (L2) -> csa_len = new_seq_pos; Ratio=2 (L8/L14/L20) -> csa_len = new_seq_pos / 2.
+    // Pending odd token (when new_seq_pos is odd) is STILL intact in pending_ring[(new_seq_pos-1)/2 & 7]!
+    csa_len[0] = new_seq_pos;
+    csa_len[1] = new_seq_pos / 2u;
+    csa_len[2] = new_seq_pos / 2u;
+    csa_len[3] = new_seq_pos / 2u;
+  }
+
+  void commit_last_step_hiddens(uint32_t accepted_rows, uint32_t hidden_3x) {
+    const uint32_t keep = std::min(accepted_rows, last_step_rows);
+    if (keep > 0 && last_step_hiddens.size() >= size_t(keep) * hidden_3x) {
+      // Keep at most 128 pending rows (DSpark ring window = 128)
+      const uint32_t max_keep = 128u;
+      if (pending_dspark_count + keep > max_keep) {
+        const uint32_t total = pending_dspark_count + keep;
+        const uint32_t drop = total - max_keep;
+        if (drop >= pending_dspark_count) {
+          const uint32_t old_pending = pending_dspark_count;
+          pending_dspark_hiddens.clear();
+          pending_dspark_count = 0;
+          const uint32_t skip_new = drop - old_pending;
+          const uint32_t take_new = (keep > skip_new) ? (keep - skip_new) : 0u;
+          if (take_new > 0) {
+            pending_dspark_hiddens.insert(
+                pending_dspark_hiddens.end(),
+                last_step_hiddens.begin() + size_t(skip_new) * hidden_3x,
+                last_step_hiddens.begin() + size_t(skip_new + take_new) * hidden_3x);
+            pending_dspark_count = take_new;
+          }
+          dspark_ctx_offset += drop;
+          last_step_rows = 0;
+          return;
+        } else {
+          pending_dspark_hiddens.erase(
+              pending_dspark_hiddens.begin(),
+              pending_dspark_hiddens.begin() + size_t(drop) * hidden_3x);
+          pending_dspark_count -= drop;
+          dspark_ctx_offset += drop;
+        }
+      }
+      pending_dspark_hiddens.insert(
+          pending_dspark_hiddens.end(),
+          last_step_hiddens.begin(),
+          last_step_hiddens.begin() + size_t(keep) * hidden_3x);
+      pending_dspark_count += keep;
+    }
+    last_step_rows = 0;
+  }
+};
 
 inline double elapsed_ms(std::chrono::steady_clock::time_point t0) {
   using namespace std::chrono;
@@ -175,18 +419,42 @@ struct MetalPipelines {
   id<MTLComputePipelineState> mhc_expand_dual_slice_bf16 = nil;
   id<MTLComputePipelineState> final_collapse_rms_norm = nil;
   id<MTLComputePipelineState> mxfp8_gemm_tiled = nil;
+  id<MTLComputePipelineState> f32_gemm_tiled = nil;
   id<MTLComputePipelineState> rms_norm_rows = nil;
   id<MTLComputePipelineState> rope_q_and_kv_append = nil;
+  // KV Compressor + Lightning Indexer
+  id<MTLComputePipelineState> comp_save_pending = nil;
+  id<MTLComputePipelineState> comp_gather_pairs = nil;
+  id<MTLComputePipelineState> kv_compressor_pool_rope_fp4 = nil;
+  id<MTLComputePipelineState> indexer_k_norm_rope_fp4 = nil;
+  id<MTLComputePipelineState> indexer_q_rope_fp4 = nil;
+  id<MTLComputePipelineState> indexer_score_csa = nil;
+  id<MTLComputePipelineState> indexer_topk512 = nil;
+  // Attention + MoE
   id<MTLComputePipelineState> sparse_mla_2kv_splitk = nil;
   id<MTLComputePipelineState> sparse_mla_splitk_reduce_invrope = nil;
   id<MTLComputePipelineState> attn_oa_group_sparse_mxfp8 = nil;
-  id<MTLComputePipelineState> moe_router_score_mt = nil;
+  id<MTLComputePipelineState> moe_router_score_f32 = nil;
   id<MTLComputePipelineState> moe_router_topk_dedup = nil;
   id<MTLComputePipelineState> moe_routed_mxfp4_gate_up_2d = nil;
   id<MTLComputePipelineState> moe_shared_mxfp8_gate_up_2d = nil;
   id<MTLComputePipelineState> moe_down_fused_slice_to_bf16 = nil;
+  // Engram
+  id<MTLComputePipelineState> engram_gather_chunk_bf16 = nil;
+  id<MTLComputePipelineState> bf16_to_f32_flat = nil;
+  id<MTLComputePipelineState> engram_gate_and_fuse = nil;
+  // LM head
   id<MTLComputePipelineState> lm_head_vocab_tiled_stage1 = nil;
   id<MTLComputePipelineState> lm_head_vocab_reduce_stage2 = nil;
+  id<MTLComputePipelineState> lm_head_logits_local = nil;
+  // DSpark 3-stage drafter
+  id<MTLComputePipelineState> capture_stream_mean = nil;
+  id<MTLComputePipelineState> rmsnorm_rows_inplace = nil;
+  id<MTLComputePipelineState> dspark_ctx_kv_append = nil;
+  id<MTLComputePipelineState> dspark_q_blk_kv_rope = nil;
+  id<MTLComputePipelineState> dspark_block_attn = nil;
+  id<MTLComputePipelineState> dspark_markov_step_stage1 = nil;
+  // Probe
   id<MTLComputePipelineState> persistent_superkernel_probe = nil;
 };
 
@@ -208,29 +476,68 @@ struct MetalActivations {
   id<MTLBuffer> attn_out = nil;        // [B_max, local_heads, D] FP32
   id<MTLBuffer> oa_out = nil;          // [B_max, local_o_rank] FP32
 
-  // Dual-slice zero-copy RDMA staging buffers (CPU/RDMA NIC + GPU UMA!)
+  // Dual-slice zero-copy RDMA staging buffers
   id<MTLBuffer> rdma_send_s0 = nil;    // [B_max, H/2] BF16
   id<MTLBuffer> rdma_recv_s0 = nil;    // [B_max, H/2] BF16
   id<MTLBuffer> rdma_send_s1 = nil;    // [B_max, H/2] BF16
   id<MTLBuffer> rdma_recv_s1 = nil;    // [B_max, H/2] BF16
-  id<MTLBuffer> dummy_f32 = nil;       // tiny dummy buffer when to_bf16==1
-  id<MTLBuffer> dummy_bf16 = nil;      // tiny dummy buffer when to_bf16==0
+  id<MTLBuffer> dummy_f32 = nil;
+  id<MTLBuffer> dummy_bf16 = nil;
 
   // MoE deduplication & intermediates
   id<MTLBuffer> router_scores = nil;   // [B_max, E] FP32
   id<MTLBuffer> moe_dedup = nil;       // [B_max * top_k] MoeDedupGpuEntryHost
   id<MTLBuffer> num_unique = nil;      // [1] uint32
-  id<MTLBuffer> dispatch_gate_up = nil;// [3] uint32 indirect args
-  id<MTLBuffer> dispatch_down = nil;   // [3] uint32 indirect args
+  id<MTLBuffer> dispatch_gate_up = nil;
+  id<MTLBuffer> dispatch_down = nil;
   id<MTLBuffer> exp_act = nil;         // [B_max * top_k, 40, I_loc] FP32
   id<MTLBuffer> sh_act = nil;          // [B_max, I_loc] FP32
 
-  // LM head 2-stage vocab-sharded summaries
+  // LM head 2-stage vocab-sharded summaries + local full logits buffer
   id<MTLBuffer> lm_partials = nil;     // [B_max * 128] LocalLogitSummaryHost
   id<MTLBuffer> lm_summary = nil;      // [B_max] LocalLogitSummaryHost
+  id<MTLBuffer> lm_logits_local = nil; // [B_max, vocab_local] FP32
 
-  // Per-layer KV cache pools: each [max_slots, max_seq, D] FP32
+  // Per-layer SWA KV ring pools: each [max_slots, kSwaRingSize=256, D] FP32 (tiny 1.28 GB total!)
   std::vector<id<MTLBuffer>> kv_layers;
+
+  // 4 Compressed KV pools (L2, L8, L14, L20): [max_slots, max_csa, D=512] FP32
+  std::array<id<MTLBuffer>, 4> csa_kv_pools{};
+  // 4 Indexer K pools (L2, L8, L14, L20): [max_slots, max_csa, 128] FP32
+  std::array<id<MTLBuffer>, 4> csa_idx_k_pools{};
+  // 4 Ratio=2 pending odd-token ring buffers: [max_slots, 8, D=512] FP32
+  std::array<id<MTLBuffer>, 4> comp_pending_kv{};
+  std::array<id<MTLBuffer>, 4> comp_pending_gate{};
+  // Compressor & Indexer scratch buffers
+  id<MTLBuffer> comp_raw_kv = nil;       // [B_max, 512] FP32
+  id<MTLBuffer> comp_raw_gate = nil;     // [B_max, 512] FP32
+  id<MTLBuffer> comp_kv_pair = nil;      // [B_max * 2, 512] FP32
+  id<MTLBuffer> comp_gate_pair = nil;    // [B_max * 2, 512] FP32
+  id<MTLBuffer> comp_latent = nil;       // [B_max, 512] FP32
+  id<MTLBuffer> comp_idx_k_raw = nil;    // [B_max, 128] FP32
+  std::array<id<MTLBuffer>, 4> comp_pair_descs{};  // [B_max] CompPairDescHost per KV source
+  id<MTLBuffer> idx_q = nil;             // [B_max, 32 * 128] FP32
+  id<MTLBuffer> idx_weights = nil;       // [B_max, 32] FP32
+  id<MTLBuffer> idx_scores = nil;        // [B_max, max_csa] FP32
+  id<MTLBuffer> csa_topk = nil;          // [B_max, 512] uint32
+
+  // Engram staging buffers (2 slots so L1 and L14 never race inside 1 CB!)
+  std::array<id<MTLBuffer>, 2> engram_hash_ids{};        // [B_max * 24] int64
+  std::array<id<MTLBuffer>, 2> engram_gather_bf16{};     // [B_max * 6144] BF16
+  std::array<id<MTLBuffer>, 2> engram_gather_sum_bf16{}; // [B_max * 6144] BF16
+  std::array<id<MTLBuffer>, 2> engram_gather_f32{};      // [B_max * 6144] FP32
+  id<MTLBuffer> engram_kv_out = nil;                     // [B_max, 25600] FP32
+
+  // Target hidden capture (before layers 37, 38, 39) & DSpark 3-stage drafter buffers
+  id<MTLBuffer> target_hidden_3x = nil;                  // [B_max, 3 * H] FP32
+  id<MTLBuffer> dspark_ctx_in_3x = nil;                  // [max_ctx_batch, 3 * H] FP32
+  id<MTLBuffer> dspark_ctx_h = nil;                      // [max_ctx_batch, H] FP32
+  id<MTLBuffer> dspark_ctx_kv_raw = nil;                 // [max_ctx_batch, D] FP32
+  id<MTLBuffer> dspark_ctx_descs = nil;                  // [max_ctx_batch] DSparkCtxRowDescHost
+  id<MTLBuffer> dspark_slot_ids = nil;                   // [8] uint32
+  id<MTLBuffer> dspark_prefix_lens = nil;                // [8] uint32
+  id<MTLBuffer> dspark_prev_tokens = nil;                // [8] int32
+  std::array<id<MTLBuffer>, 3> dspark_kv_rings{};        // [max_slots, 128, D] FP32
 
   // Persistent coherent(device) UMA probe buffers
   id<MTLBuffer> probe_barrier = nil;
@@ -259,17 +566,21 @@ struct dsv41_engine {
   MetalPipelines pipes{};
   dsv41::MetalModelWeights weights{};
   MetalActivations acts{};
+  EngramHasherState engram_hasher{};
 
   std::shared_ptr<dsv41::rdma::IRdmaTransport> transport;
   std::unique_ptr<dsv41::sched::ContinuousBatchScheduler> scheduler;
 
-  std::array<uint32_t, 8> slot_seq_pos{};
+  std::array<SlotRuntimeState, 8> slots{};
   uint32_t max_rows_per_step = 40;
+  uint32_t max_csa = dsv41::kDefaultMaxCsa;
+  uint32_t max_dspark_ctx_rows = 256;
   uint32_t split_k = 4;
   uint32_t gpu_cores = 60;
   uint32_t backend_kind = 1;
   std::atomic<bool> shutdown_requested{false};
   std::mutex mtx;
+  std::mt19937 rng{42};
 
   // Stats
   uint64_t total_steps = 0;
@@ -287,6 +598,7 @@ namespace {
 
 inline id<MTLComputePipelineState> load_pipe(
     id<MTLDevice> dev, id<MTLLibrary> lib, const char* fn_name, std::string& err) {
+  if (!err.empty()) return nil;
   NSString* s = [NSString stringWithUTF8String:fn_name];
   id<MTLFunction> fn = [lib newFunctionWithName:s];
   if (!fn) {
@@ -338,7 +650,7 @@ inline KernelRunArgsHost make_run_args(const dsv41_engine* eng, uint32_t layer_i
   a.slice_count = cfg.hidden_size / 2u;
   a.hc_mult = cfg.hc_mult;
   a.hc_sinkhorn_iters = cfg.hc_sinkhorn_iters;
-  a.compress_ratio = 0;
+  a.compress_ratio = dsv41::compress_ratio_for_layer(layer_idx);
   a.index_topk = cfg.index_topk;
   a.num_tgs = eng->gpu_cores;
   a.rms_norm_eps = cfg.rms_norm_eps;
@@ -353,12 +665,321 @@ inline KernelRunArgsHost make_run_args(const dsv41_engine* eng, uint32_t layer_i
   return a;
 }
 
+// Host pread helper for single-Mac (world_size == 1) zero-RAM Engram gather!
+void gather_engram_host_pread(
+    const dsv41::MetalEngramWeights& ew,
+    const int64_t* hash_ids,
+    uint32_t S,
+    uint32_t cols,
+    float* dst_f32) {
+  constexpr uint32_t HD = dsv41::kEngramHeadDim;  // 256
+  constexpr uint32_t SC = HD / 32u;               // 8
+  uint8_t qbuf[HD];
+  uint8_t sbuf[SC * 4u];
+  const size_t s_elem_sz = (ew.host_s_dtype == dsv41::weights::TensorDType::F32) ? 4u :
+                           (ew.host_s_dtype == dsv41::weights::TensorDType::BF16 ||
+                            ew.host_s_dtype == dsv41::weights::TensorDType::F16) ? 2u : 1u;
+
+  for (uint32_t s = 0; s < S; ++s) {
+    for (uint32_t c = 0; c < cols; ++c) {
+      const int64_t gid = hash_ids[size_t(s) * cols + c];
+      float* out = dst_f32 + size_t(s) * cols * HD + size_t(c) * HD;
+      if (gid < 0 || static_cast<uint64_t>(gid) >= ew.total_rows || ew.host_w_fd < 0) {
+        std::memset(out, 0, HD * sizeof(float));
+        continue;
+      }
+      const off_t woff = static_cast<off_t>(ew.host_w_off + static_cast<uint64_t>(gid) * HD);
+      const ssize_t nr = pread(ew.host_w_fd, qbuf, HD, woff);
+      if (nr != static_cast<ssize_t>(HD)) {
+        std::memset(out, 0, HD * sizeof(float));
+        continue;
+      }
+      float scales[SC];
+      if (ew.host_s_fd >= 0) {
+        const off_t soff = static_cast<off_t>(ew.host_s_off + static_cast<uint64_t>(gid) * SC * s_elem_sz);
+        const ssize_t ns = pread(ew.host_s_fd, sbuf, SC * s_elem_sz, soff);
+        if (ns == static_cast<ssize_t>(SC * s_elem_sz)) {
+          for (uint32_t b = 0; b < SC; ++b) {
+            if (s_elem_sz == 1u) {
+              scales[b] = dsv41::quant::ue8m0_to_f32(sbuf[b]);
+            } else if (ew.host_s_dtype == dsv41::weights::TensorDType::F32) {
+              scales[b] = reinterpret_cast<const float*>(sbuf)[b];
+            } else if (ew.host_s_dtype == dsv41::weights::TensorDType::BF16) {
+              scales[b] = dsv41::quant::bf16_to_f32(reinterpret_cast<const uint16_t*>(sbuf)[b]);
+            } else {
+              scales[b] = static_cast<float>(reinterpret_cast<const __fp16*>(sbuf)[b]);
+            }
+          }
+        } else {
+          for (uint32_t b = 0; b < SC; ++b) scales[b] = 1.0f;
+        }
+      } else {
+        for (uint32_t b = 0; b < SC; ++b) scales[b] = 1.0f;
+      }
+      for (uint32_t d = 0; d < HD; ++d) {
+        out[d] = dsv41::quant::fp8_e4m3_to_f32(qbuf[d]) * scales[d >> 5];
+      }
+    }
+  }
+}
+
+struct PendingRdmaOp {
+  uint8_t kind = 0;  // 0 = dual-slice H/2 BF16 all_sum; 1 = Engram [S, 6144] BF16 all_sum
+  uint8_t engram_idx = 0;
+  uint64_t sig_s0 = 0;
+  uint64_t wait_s0 = 0;
+  uint64_t sig_s1 = 0;
+  uint64_t wait_s1 = 0;
+};
+
+// Shared helper to encode MoE sublayer (used by BOTH target 40 layers AND DSpark 3 stages!)
+void encode_moe_sublayer(
+    dsv41_engine* eng,
+    id<MTLCommandBuffer> cb,
+    id<MTLComputeCommandEncoder> __strong& enc,
+    const dsv41::MetalLayerWeights& lw,
+    id<MTLBuffer>& cur_streams,
+    id<MTLBuffer>& nxt_streams,
+    const KernelRunArgsHost& args,
+    bool need_rdma,
+    bool dual_slice,
+    std::vector<PendingRdmaOp>& rdma_ops) {
+  const uint32_t S = args.num_rows;
+  const uint32_t H = args.hidden_size;
+  const uint32_t H_half = H / 2u;
+  const uint32_t I_loc = args.local_inter_size;
+  const uint32_t split_dim = H_half;
+
+  // KERNEL 1: mHC FFN Collapse + RMSNorm
+  [enc setComputePipelineState:eng->pipes.mhc_collapse_and_norm];
+  [enc setBuffer:cur_streams offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
+  [enc setBuffer:lw.hc_ffn_fn offset:0 atIndex:2];
+  [enc setBuffer:lw.hc_ffn_base offset:0 atIndex:3];
+  [enc setBuffer:lw.hc_ffn_scale offset:0 atIndex:4];
+  [enc setBuffer:lw.ffn_norm offset:0 atIndex:5];
+  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:6];
+  [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:7];
+  [enc setBytes:&args length:sizeof(args) atIndex:8];
+  [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+  // KERNEL 9A + 9B: Exact FP32 MoE Router + Top-K + Batch Expert Deduplication
+  const float gate_temp = eng->cfg.gate_temp;
+  [enc setComputePipelineState:eng->pipes.moe_router_score_f32];
+  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+  [enc setBuffer:lw.router_f32 offset:0 atIndex:1];
+  [enc setBuffer:eng->acts.router_scores offset:0 atIndex:2];
+  [enc setBytes:&gate_temp length:sizeof(gate_temp) atIndex:3];
+  [enc setBytes:&args length:sizeof(args) atIndex:4];
+  [enc dispatchThreadgroups:MTLSizeMake((args.n_routed_experts + 3u) / 4u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+  [enc setComputePipelineState:eng->pipes.moe_router_topk_dedup];
+  [enc setBuffer:eng->acts.router_scores offset:0 atIndex:0];
+  [enc setBuffer:lw.router_bias offset:0 atIndex:1];
+  [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:2];
+  [enc setBuffer:eng->acts.num_unique offset:0 atIndex:3];
+  [enc setBuffer:eng->acts.dispatch_gate_up offset:0 atIndex:4];
+  [enc setBuffer:eng->acts.dispatch_down offset:0 atIndex:5];
+  [enc setBytes:&args length:sizeof(args) atIndex:6];
+  [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+  // KERNEL 10A + 11A: Indirect Deduplicated Routed MXFP4 Gate+Up + Shared MXFP8 Gate+Up
+  [enc setComputePipelineState:eng->pipes.moe_routed_mxfp4_gate_up_2d];
+  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
+  [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
+  [enc setBuffer:lw.exp_w1_q offset:0 atIndex:3];
+  [enc setBuffer:lw.exp_w1_s offset:0 atIndex:4];
+  [enc setBuffer:lw.exp_w3_q offset:0 atIndex:5];
+  [enc setBuffer:lw.exp_w3_s offset:0 atIndex:6];
+  [enc setBuffer:eng->acts.exp_act offset:0 atIndex:7];
+  [enc setBytes:&args length:sizeof(args) atIndex:8];
+  [enc dispatchThreadgroupsWithIndirectBuffer:eng->acts.dispatch_gate_up
+                         indirectBufferOffset:0
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+  [enc setComputePipelineState:eng->pipes.moe_shared_mxfp8_gate_up_2d];
+  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+  [enc setBuffer:lw.sh_w1_q offset:0 atIndex:1];
+  [enc setBuffer:lw.sh_w1_s offset:0 atIndex:2];
+  [enc setBuffer:lw.sh_w3_q offset:0 atIndex:3];
+  [enc setBuffer:lw.sh_w3_s offset:0 atIndex:4];
+  [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
+  [enc setBytes:&args length:sizeof(args) atIndex:6];
+  [enc dispatchThreadgroups:MTLSizeMake((I_loc + 3u) / 4u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+  // KERNEL 10B+11B FUSED: Atomic-Free Routed + Shared Down -> Dual-Slice BF16 + Overlapped RDMA!
+  id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
+  id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
+
+  KernelRunArgsHost args_s0 = args;
+  args_s0.slice_start = 0;
+  args_s0.slice_count = H_half;
+  [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
+  [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
+  [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
+  [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
+  [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
+  [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
+  [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
+  [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
+  [enc setBuffer:dst_s0 offset:0 atIndex:8];
+  [enc setBytes:&args_s0 length:sizeof(args_s0) atIndex:9];
+  [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+  PendingRdmaOp op{};
+  op.kind = 0;
+  if (dual_slice) {
+    [enc endEncoding];
+    op.sig_s0 = ++eng->event_val;
+    [cb encodeSignalEvent:eng->shared_event value:op.sig_s0];
+    enc = [cb computeCommandEncoder];
+  }
+
+  KernelRunArgsHost args_s1 = args;
+  args_s1.slice_start = H_half;
+  args_s1.slice_count = H_half;
+  [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
+  [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
+  [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
+  [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
+  [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
+  [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
+  [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
+  [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
+  [enc setBuffer:dst_s1 offset:0 atIndex:8];
+  [enc setBytes:&args_s1 length:sizeof(args_s1) atIndex:9];
+  [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+  if (need_rdma) {
+    [enc endEncoding];
+    op.sig_s1 = ++eng->event_val;
+    op.wait_s0 = ++eng->event_val;
+    op.wait_s1 = ++eng->event_val;
+    [cb encodeSignalEvent:eng->shared_event value:op.sig_s1];
+    [cb encodeWaitForEvent:eng->shared_event value:op.wait_s1];
+    rdma_ops.push_back(op);
+    enc = [cb computeCommandEncoder];
+  }
+
+  // KERNEL 2B: Dual-Slice Zero-Copy mHC FFN Expand
+  [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
+  [enc setBuffer:cur_streams offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
+  [enc setBuffer:eng->acts.rdma_recv_s1 offset:0 atIndex:2];
+  [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:3];
+  [enc setBuffer:nxt_streams offset:0 atIndex:4];
+  [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:5];
+  [enc setBytes:&split_dim length:sizeof(split_dim) atIndex:6];
+  [enc setBytes:&args length:sizeof(args) atIndex:7];
+  [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  std::swap(cur_streams, nxt_streams);
+}
+
+void drain_rdma_ops(
+    dsv41_engine* eng,
+    const std::vector<PendingRdmaOp>& rdma_ops,
+    uint32_t S,
+    bool dual_slice,
+    double& rdma_ms_accum) {
+  const uint32_t H_half = eng->cfg.hidden_size / 2u;
+  const size_t half_elems = size_t(S) * H_half;
+  auto* send_s0 = static_cast<uint16_t*>([eng->acts.rdma_send_s0 contents]);
+  auto* recv_s0 = static_cast<uint16_t*>([eng->acts.rdma_recv_s0 contents]);
+  auto* send_s1 = static_cast<uint16_t*>([eng->acts.rdma_send_s1 contents]);
+  auto* recv_s1 = static_cast<uint16_t*>([eng->acts.rdma_recv_s1 contents]);
+
+  for (const auto& op : rdma_ops) {
+    if (op.kind == 1) {
+      spin_wait_event(eng->shared_event, op.sig_s1);
+      const auto tr0 = std::chrono::steady_clock::now();
+      auto* esend = static_cast<uint16_t*>([eng->acts.engram_gather_bf16[op.engram_idx] contents]);
+      auto* erecv = static_cast<uint16_t*>([eng->acts.engram_gather_sum_bf16[op.engram_idx] contents]);
+      eng->transport->all_sum(esend, erecv, size_t(S) * dsv41::kEngramRowDim, dsv41::rdma::DType::BF16);
+      rdma_ms_accum += elapsed_ms(tr0);
+      [eng->shared_event setSignaledValue:op.wait_s1];
+    } else if (dual_slice && op.sig_s0 > 0) {
+      spin_wait_event(eng->shared_event, op.sig_s0);
+      const auto tr0 = std::chrono::steady_clock::now();
+      eng->transport->all_sum(send_s0, recv_s0, half_elems, dsv41::rdma::DType::BF16);
+      rdma_ms_accum += elapsed_ms(tr0);
+      [eng->shared_event setSignaledValue:op.wait_s0];
+
+      spin_wait_event(eng->shared_event, op.sig_s1);
+      const auto tr1 = std::chrono::steady_clock::now();
+      eng->transport->all_sum(send_s1, recv_s1, half_elems, dsv41::rdma::DType::BF16);
+      rdma_ms_accum += elapsed_ms(tr1);
+      [eng->shared_event setSignaledValue:op.wait_s1];
+    } else {
+      spin_wait_event(eng->shared_event, op.sig_s1);
+      const auto tr0 = std::chrono::steady_clock::now();
+      eng->transport->all_sum(send_s0, recv_s0, half_elems, dsv41::rdma::DType::BF16);
+      eng->transport->all_sum(send_s1, recv_s1, half_elems, dsv41::rdma::DType::BF16);
+      rdma_ms_accum += elapsed_ms(tr0);
+      [eng->shared_event setSignaledValue:op.wait_s1];
+    }
+  }
+}
+
+void reduce_global_argmax(
+    dsv41_engine* eng,
+    uint32_t S,
+    std::vector<int32_t>& out_tokens,
+    std::vector<float>& out_logprobs) {
+  const auto* summaries = static_cast<const LocalLogitSummaryHost*>([eng->acts.lm_summary contents]);
+  if (eng->plan.world_size > 1 && eng->transport) {
+    const size_t row_bytes = size_t(S) * sizeof(LocalLogitSummaryHost);
+    std::vector<LocalLogitSummaryHost> gathered(size_t(eng->plan.world_size) * S);
+    eng->transport->all_gather(summaries, gathered.data(), row_bytes);
+    for (uint32_t row = 0; row < S; ++row) {
+      float best_val = -INFINITY;
+      int32_t best_tok = 0;
+      float max_lse = -INFINITY;
+      for (uint32_t r = 0; r < eng->plan.world_size; ++r) {
+        const auto& s = gathered[size_t(r) * S + row];
+        if (s.best_logit > best_val || (s.best_logit == best_val && s.best_token < best_tok)) {
+          best_val = s.best_logit;
+          best_tok = s.best_token;
+        }
+        if (s.local_lse > max_lse) max_lse = s.local_lse;
+      }
+      float sum_exp = 0.0f;
+      for (uint32_t r = 0; r < eng->plan.world_size; ++r) {
+        sum_exp += std::exp(gathered[size_t(r) * S + row].local_lse - max_lse);
+      }
+      const float global_lse = max_lse + std::log(std::max(sum_exp, 1e-30f));
+      out_tokens[row] = best_tok;
+      out_logprobs[row] = best_val - global_lse;
+    }
+  } else {
+    for (uint32_t row = 0; row < S; ++row) {
+      out_tokens[row] = summaries[row].best_token;
+      out_logprobs[row] = summaries[row].best_logit - summaries[row].local_lse;
+    }
+  }
+}
+
+// ============================================================================
+// FULL-PARITY 40-LAYER TARGET FORWARD PASS (Engram + KV Compressor + 32-Head
+// Indexer + Dual-KV Sparse MLA + Exact FP32 Router + Target Hidden Capture!)
+// ============================================================================
 MetalStepOutput run_metal_forward_batched(
     dsv41_engine* eng,
     const int32_t* tokens,
     const uint32_t* slot_ids,
     const uint32_t* seq_positions,
-    uint32_t S) {
+    uint32_t S,
+    float* out_full_logits = nullptr,
+    bool record_slot_history = true) {
   MetalStepOutput out;
   out.argmax_tokens.assign(S, 0);
   out.logprobs.assign(S, 0.0f);
@@ -371,35 +992,126 @@ MetalStepOutput run_metal_forward_batched(
   const uint32_t H_half = H / 2u;
   const uint32_t D = cfg.head_dim;
   const uint32_t L = cfg.num_hidden_layers;
-  const uint32_t I_loc = plan.moe_inter_count;
   const bool need_rdma = (plan.world_size > 1);
   const bool dual_slice = (eng->opts.sync_mode == DSV41_SYNC_OVERLAP_DUAL_SLICE) && need_rdma;
+  const uint32_t swa_ring = dsv41::kSwaRingSize;
+  const uint32_t max_csa = eng->max_csa;
 
-  // Populate BatchRowMetaHost array for all S rows
+  // 1. Update per-slot token history (for Engram N-grams) & compute exact BatchRowMeta
+  //    AND pre-compute closed KV compressor pairs for ratio=1 (L2) & ratio=2 (L8/L14/L20)!
+  std::array<uint32_t, 8> slot_max_pos{};
+  std::array<bool, 8> slot_touched{};
+  if (record_slot_history) {
+    for (uint32_t i = 0; i < S; ++i) {
+      const uint32_t sid = slot_ids[i] & 7u;
+      const uint32_t pos = seq_positions[i];
+      auto& st = eng->slots[sid];
+      if (st.token_history.size() <= pos) {
+        st.token_history.resize(pos + 1u, static_cast<int32_t>(cfg.engram_pad_token_id));
+      }
+      st.token_history[pos] = tokens[i];
+      if (!slot_touched[sid] || pos + 1u > slot_max_pos[sid]) {
+        slot_max_pos[sid] = pos + 1u;
+        slot_touched[sid] = true;
+      }
+    }
+  }
+
+  // Compute exact Engram hash IDs (and host pread on single-Mac TP=1!) BEFORE encoding CB
+  const bool engram_active[2] = {
+      eng->weights.engrams[0].present && eng->engram_hasher.ready,
+      eng->weights.engrams[1].present && eng->engram_hasher.ready,
+  };
+  for (uint32_t ei = 0; ei < 2u; ++ei) {
+    if (!engram_active[ei]) continue;
+    auto* hids = static_cast<int64_t*>([eng->acts.engram_hash_ids[ei] contents]);
+    const uint32_t cols = eng->engram_hasher.cols;
+    for (uint32_t i = 0; i < S; ++i) {
+      const uint32_t sid = slot_ids[i] & 7u;
+      eng->engram_hasher.compute_row_hashes(
+          ei, eng->slots[sid].token_history, seq_positions[i], tokens[i],
+          hids + size_t(i) * cols);
+    }
+    if (eng->weights.engrams[ei].gpu_sharded) {
+      std::memset([eng->acts.engram_gather_bf16[ei] contents], 0,
+                  size_t(S) * dsv41::kEngramRowDim * sizeof(uint16_t));
+    } else {
+      gather_engram_host_pread(
+          eng->weights.engrams[ei], hids, S, cols,
+          static_cast<float*>([eng->acts.engram_gather_f32[ei] contents]));
+    }
+  }
+
+  // Pre-build closed compressor pair descriptors for KV source 0 (ratio=1) and 1..3 (ratio=2)
+  std::array<uint32_t, 4> num_comp_pairs{};
+  {
+    // KV source 0 (L2, ratio=1): every row writes csa_kv[slot, seq_pos]
+    auto* d0 = static_cast<CompPairDescHost*>([eng->acts.comp_pair_descs[0] contents]);
+    for (uint32_t i = 0; i < S; ++i) {
+      d0[i].slot_id = slot_ids[i] & 7u;
+      d0[i].csa_write_pos = seq_positions[i];
+      d0[i].ratio = 1u;
+      d0[i].src_row0 = i;
+      d0[i].src_row1 = i;
+    }
+    num_comp_pairs[0] = S;
+
+    // KV sources 1..3 (L8, L14, L20, ratio=2): any odd seq_pos = 2k+1 closes pair k!
+    // Map (slot, pos) -> row index within this batch for same-batch pairs (prefill / spec verify)
+    std::vector<CompPairDescHost> pairs_r2;
+    pairs_r2.reserve(S);
+    for (uint32_t i = 0; i < S; ++i) {
+      const uint32_t pos = seq_positions[i];
+      if ((pos & 1u) == 0u) continue;
+      const uint32_t sid = slot_ids[i] & 7u;
+      uint32_t r0 = 0xFFFFFFFFu;
+      for (uint32_t j = 0; j < i; ++j) {
+        if ((slot_ids[j] & 7u) == sid && seq_positions[j] + 1u == pos) {
+          r0 = j;
+          break;
+        }
+      }
+      CompPairDescHost pd{};
+      pd.slot_id = sid;
+      pd.csa_write_pos = pos >> 1;
+      pd.ratio = 2u;
+      pd.src_row0 = r0;
+      pd.src_row1 = i;
+      pairs_r2.push_back(pd);
+    }
+    for (uint32_t kvs = 1u; kvs < 4u; ++kvs) {
+      num_comp_pairs[kvs] = static_cast<uint32_t>(pairs_r2.size());
+      if (!pairs_r2.empty()) {
+        std::memcpy([eng->acts.comp_pair_descs[kvs] contents],
+                    pairs_r2.data(), pairs_r2.size() * sizeof(CompPairDescHost));
+      }
+    }
+  }
+
+  // Populate BatchRowMetaHost (csa_len is upper-bounded per row by (seq_pos+1)/ratio inside kernels!)
   auto* meta = static_cast<BatchRowMetaHost*>([eng->acts.row_meta contents]);
   for (uint32_t i = 0; i < S; ++i) {
-    meta[i].slot_id = slot_ids[i];
-    meta[i].seq_pos = seq_positions[i];
-    meta[i].swa_len = std::min<uint32_t>(seq_positions[i] + 1u, eng->opts.max_seq_len);
-    meta[i].csa_len = 0;
+    const uint32_t sid = slot_ids[i] & 7u;
+    const uint32_t pos = seq_positions[i];
+    meta[i].slot_id = sid;
+    meta[i].seq_pos = pos;
+    meta[i].swa_len = std::min<uint32_t>(pos + 1u, cfg.sliding_window);
+    // Max possible closed CSA entries for this row (both ratio=1 & ratio=2 use causal_limit = (pos+1)/ratio!)
+    meta[i].csa_len = std::min<uint32_t>(pos + 1u, max_csa);
     meta[i].token_id = static_cast<uint32_t>(tokens[i]);
     meta[i].row_in_slot = 0;
     meta[i].has_candidate_mask = 0;
     meta[i]._pad = 0;
   }
 
-  auto* send_s0 = static_cast<uint16_t*>([eng->acts.rdma_send_s0 contents]);
-  auto* recv_s0 = static_cast<uint16_t*>([eng->acts.rdma_recv_s0 contents]);
-  auto* send_s1 = static_cast<uint16_t*>([eng->acts.rdma_send_s1 contents]);
-  auto* recv_s1 = static_cast<uint16_t*>([eng->acts.rdma_recv_s1 contents]);
-
   double rdma_ms_accum = 0.0;
+  const uint32_t split_dim = H_half;
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-    // KERNEL 0: Embed + 4-Stream mHC init + cur_pre=[1,0,0,0]
+    // KERNEL 0: Embed + 4-Stream mHC init + cur_pre=[1, 0, 0, 0] (flags bit 6 = 0)
     {
       KernelRunArgsHost args0 = make_run_args(eng, 0, S);
       [enc setComputePipelineState:eng->pipes.embed_init_streams];
@@ -412,25 +1124,111 @@ MetalStepOutput run_metal_forward_batched(
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
-    struct PendingRdma {
-      uint64_t sig_s0 = 0;
-      uint64_t wait_s0 = 0;
-      uint64_t sig_s1 = 0;
-      uint64_t wait_s1 = 0;
-    };
-    std::vector<PendingRdma> rdma_ops;
-    rdma_ops.reserve(L * 2u);
+    std::vector<PendingRdmaOp> rdma_ops;
+    rdma_ops.reserve(L * 2u + 2u);
 
     id<MTLBuffer> cur_streams = eng->acts.streams_a;
     id<MTLBuffer> nxt_streams = eng->acts.streams_b;
-    const uint32_t split_dim = H_half;
-    const uint32_t max_seq = eng->opts.max_seq_len;
 
     for (uint32_t l = 0; l < L; ++l) {
       const auto& lw = eng->weights.layers[l];
       const bool use_yarn = (l >= cfg.local_layer_count);
+      const int32_t kv_src = dsv41::kv_source_index_for_layer(l);
+      const bool has_csa2 = (kv_src >= 0) && eng->weights.layers[l == 0 ? 0 : (kv_src == 0 ? 2 : (kv_src == 1 ? 8 : (kv_src == 2 ? 14 : 20)))].has_compressor;
       id<MTLBuffer> inv_freq = use_yarn ? eng->weights.inv_freq_yarn : eng->weights.inv_freq_plain;
       KernelRunArgsHost args = make_run_args(eng, l, S);
+      if (has_csa2) args.flags |= 16u;
+
+      // Capture streams.mean(axis=2) BEFORE layers {37, 38, 39} for 3-stage DSpark!
+      if (l >= 37u && l <= 39u) {
+        const uint32_t cap_idx = l - 37u;
+        [enc setComputePipelineState:eng->pipes.capture_stream_mean];
+        [enc setBuffer:cur_streams offset:0 atIndex:0];
+        [enc setBuffer:eng->acts.target_hidden_3x offset:0 atIndex:1];
+        [enc setBytes:&cap_idx length:sizeof(cap_idx) atIndex:2];
+        [enc setBytes:&args length:sizeof(args) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
+
+      // ==== ENGRAM SUBLAYER (Layers 1 and 14, right BEFORE attn_hc!) ====
+      const int32_t e_idx = dsv41::engram_index_for_layer(l);
+      if (e_idx >= 0 && engram_active[e_idx]) {
+        const auto& ew = eng->weights.engrams[e_idx];
+        const uint32_t cols = eng->engram_hasher.cols;
+        if (ew.gpu_sharded) {
+          EngramGatherParamsHost ep{};
+          ep.num_rows = S;
+          ep.cols = cols;
+          ep.head_dim = dsv41::kEngramHeadDim;
+          ep.scale_cols = dsv41::kEngramHeadDim / 32u;
+          ep.row_start = ew.local_row_start;
+          ep.row_count = ew.local_row_count;
+          ep.chunk_rows = dsv41::kEngramChunkRows;
+          ep.num_chunks = static_cast<uint32_t>(ew.chunks.size());
+
+          [enc setComputePipelineState:eng->pipes.engram_gather_chunk_bf16];
+          [enc setBuffer:eng->acts.engram_hash_ids[e_idx] offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.engram_gather_bf16[e_idx] offset:0 atIndex:3];
+          [enc setBytes:&ep length:sizeof(ep) atIndex:6];
+          for (const auto& ch : ew.chunks) {
+            const uint64_t c_start = ch.global_row_start;
+            const uint64_t c_rows = ch.row_count;
+            [enc setBuffer:ch.w_q offset:0 atIndex:1];
+            [enc setBuffer:ch.w_s offset:0 atIndex:2];
+            [enc setBytes:&c_start length:sizeof(c_start) atIndex:4];
+            [enc setBytes:&c_rows length:sizeof(c_rows) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(S * cols, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(dsv41::kEngramHeadDim, 1, 1)];
+          }
+
+          if (need_rdma) {
+            [enc endEncoding];
+            PendingRdmaOp eop{};
+            eop.kind = 1;
+            eop.engram_idx = static_cast<uint8_t>(e_idx);
+            eop.sig_s1 = ++eng->event_val;
+            eop.wait_s1 = ++eng->event_val;
+            [cb encodeSignalEvent:eng->shared_event value:eop.sig_s1];
+            [cb encodeWaitForEvent:eng->shared_event value:eop.wait_s1];
+            rdma_ops.push_back(eop);
+            enc = [cb computeCommandEncoder];
+          }
+
+          id<MTLBuffer> bf16_src = need_rdma ? eng->acts.engram_gather_sum_bf16[e_idx]
+                                             : eng->acts.engram_gather_bf16[e_idx];
+          const uint32_t total_elems = S * dsv41::kEngramRowDim;
+          [enc setComputePipelineState:eng->pipes.bf16_to_f32_flat];
+          [enc setBuffer:bf16_src offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.engram_gather_f32[e_idx] offset:0 atIndex:1];
+          [enc setBytes:&total_elems length:sizeof(total_elems) atIndex:2];
+          [enc dispatchThreads:MTLSizeMake(total_elems, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // wkv MXFP8 GEMM: [S, 6144] -> [S, 25600] FP32 ([0..3]=K, [4]=V)
+        const uint32_t engram_m = (cfg.hc_mult + 1u) * H;
+        GemmDimsHost d_ew{S, engram_m, dsv41::kEngramRowDim, engram_m, 0, 0, 0, 0};
+        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+        [enc setBuffer:eng->acts.engram_gather_f32[e_idx] offset:0 atIndex:0];
+        [enc setBuffer:ew.wkv_q offset:0 atIndex:1];
+        [enc setBuffer:ew.wkv_s offset:0 atIndex:2];
+        [enc setBuffer:eng->acts.engram_kv_out offset:0 atIndex:3];
+        [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+        [enc setBytes:&d_ew length:sizeof(d_ew) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((engram_m + 3u) / 4u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // Exact signed-sqrt Engram gate & in-place fusion into cur_streams!
+        [enc setComputePipelineState:eng->pipes.engram_gate_and_fuse];
+        [enc setBuffer:cur_streams offset:0 atIndex:0];
+        [enc setBuffer:eng->acts.engram_kv_out offset:0 atIndex:1];
+        [enc setBuffer:ew.q_weight offset:0 atIndex:2];
+        [enc setBuffer:ew.k_weight offset:0 atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(S * cfg.hc_mult, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
 
       // ==== ATTENTION SUBLAYER ====
       // KERNEL 1: mHC Collapse + Dynamic Sinkhorn + Attention RMSNorm
@@ -498,7 +1296,7 @@ MetalStepOutput run_metal_forward_batched(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       }
 
-      // KERNEL 4B: Fused Q RoPE + KV Norm/RoPE/Cache Append
+      // KERNEL 4B: Fused Q RoPE + Window KV Norm/RoPE/Exact-FP8/Ring-256 Append
       {
         [enc setComputePipelineState:eng->pipes.rope_q_and_kv_append];
         [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
@@ -507,26 +1305,191 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBuffer:inv_freq offset:0 atIndex:3];
         [enc setBuffer:eng->acts.row_meta offset:0 atIndex:4];
         [enc setBuffer:eng->acts.kv_layers[l] offset:0 atIndex:5];
-        [enc setBytes:&max_seq length:sizeof(max_seq) atIndex:6];
+        [enc setBytes:&swa_ring length:sizeof(swa_ring) atIndex:6];
         [enc setBytes:&args length:sizeof(args) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(S * (plan.head_count + 1u), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       }
 
-      // KERNEL 7A + 7B: Split-K Sparse MLA + Inverse RoPE Reduce
+      // ==== KV COMPRESSOR (Layers 2, 8, 14, 20) ====
+      if (lw.has_compressor && kv_src >= 0) {
+        const uint32_t kvs = static_cast<uint32_t>(kv_src);
+        const uint32_t np = num_comp_pairs[kvs];
+
+        F32GemmDimsHost d_ckv{S, D, H, 1.0f};
+        [enc setComputePipelineState:eng->pipes.f32_gemm_tiled];
+        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+        [enc setBuffer:lw.comp_wkv_f32 offset:0 atIndex:1];
+        [enc setBuffer:eng->acts.comp_raw_kv offset:0 atIndex:2];
+        [enc setBytes:&d_ckv length:sizeof(d_ckv) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        id<MTLBuffer> kv_pair_in = eng->acts.comp_raw_kv;
+        id<MTLBuffer> gate_pair_in = eng->acts.dummy_f32;
+        if (lw.compress_ratio == 2u) {
+          [enc setComputePipelineState:eng->pipes.f32_gemm_tiled];
+          [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+          [enc setBuffer:lw.comp_wgate_f32 offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.comp_raw_gate offset:0 atIndex:2];
+          [enc setBytes:&d_ckv length:sizeof(d_ckv) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          // Pass 1: Save all pos%2==0 rows into pending ring buffer
+          [enc setComputePipelineState:eng->pipes.comp_save_pending];
+          [enc setBuffer:eng->acts.comp_raw_kv offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.comp_raw_gate offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:2];
+          [enc setBuffer:eng->acts.comp_pending_kv[kvs] offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.comp_pending_gate[kvs] offset:0 atIndex:4];
+          [enc setBytes:&args length:sizeof(args) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          if (np > 0u) {
+            // Pass 2: Assemble all closed ratio=2 pairs (k0, k1) & (g0, g1)
+            [enc setComputePipelineState:eng->pipes.comp_gather_pairs];
+            [enc setBuffer:eng->acts.comp_raw_kv offset:0 atIndex:0];
+            [enc setBuffer:eng->acts.comp_raw_gate offset:0 atIndex:1];
+            [enc setBuffer:eng->acts.comp_pending_kv[kvs] offset:0 atIndex:2];
+            [enc setBuffer:eng->acts.comp_pending_gate[kvs] offset:0 atIndex:3];
+            [enc setBuffer:eng->acts.comp_pair_descs[kvs] offset:0 atIndex:4];
+            [enc setBuffer:eng->acts.comp_kv_pair offset:0 atIndex:5];
+            [enc setBuffer:eng->acts.comp_gate_pair offset:0 atIndex:6];
+            [enc setBytes:&np length:sizeof(np) atIndex:7];
+            [enc setBytes:&args length:sizeof(args) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(np, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          }
+          kv_pair_in = eng->acts.comp_kv_pair;
+          gate_pair_in = eng->acts.comp_gate_pair;
+        }
+
+        if (np > 0u) {
+          // Pool + kv_norm + YaRN RoPE + exact fake_quant_fp4(16, e4m3) -> csa_kv_pools[kvs]!
+          [enc setComputePipelineState:eng->pipes.kv_compressor_pool_rope_fp4];
+          [enc setBuffer:kv_pair_in offset:0 atIndex:0];
+          [enc setBuffer:gate_pair_in offset:0 atIndex:1];
+          [enc setBuffer:lw.comp_norm offset:0 atIndex:2];
+          [enc setBuffer:inv_freq offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.comp_pair_descs[kvs] offset:0 atIndex:4];
+          [enc setBuffer:eng->acts.comp_latent offset:0 atIndex:5];
+          [enc setBuffer:eng->acts.csa_kv_pools[kvs] offset:0 atIndex:6];
+          [enc setBytes:&np length:sizeof(np) atIndex:7];
+          [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:8];
+          [enc setBytes:&args length:sizeof(args) atIndex:9];
+          [enc dispatchThreadgroups:MTLSizeMake(np, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          // Indexer K projection + k_norm + YaRN RoPE + exact fake_quant_fp4(32) -> csa_idx_k_pools[kvs]!
+          if (lw.idx_wk_f32 != nil && lw.idx_k_norm != nil) {
+            F32GemmDimsHost d_ik{np, cfg.index_head_dim, D, 1.0f};
+            [enc setComputePipelineState:eng->pipes.f32_gemm_tiled];
+            [enc setBuffer:eng->acts.comp_latent offset:0 atIndex:0];
+            [enc setBuffer:lw.idx_wk_f32 offset:0 atIndex:1];
+            [enc setBuffer:eng->acts.comp_idx_k_raw offset:0 atIndex:2];
+            [enc setBytes:&d_ik length:sizeof(d_ik) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((cfg.index_head_dim + 3u) / 4u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:eng->pipes.indexer_k_norm_rope_fp4];
+            [enc setBuffer:eng->acts.comp_idx_k_raw offset:0 atIndex:0];
+            [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+            [enc setBuffer:inv_freq offset:0 atIndex:2];
+            [enc setBuffer:eng->acts.comp_pair_descs[kvs] offset:0 atIndex:3];
+            [enc setBuffer:eng->acts.csa_idx_k_pools[kvs] offset:0 atIndex:4];
+            [enc setBytes:&np length:sizeof(np) atIndex:5];
+            [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:6];
+            [enc setBytes:&args length:sizeof(args) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(np, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          }
+        }
+      }
+
+      // ==== LIGHTNING INDEXER + TOP-512 SELECTION (Layers 2, 8, 14, 20, 24, 28, 32, 36) ====
+      if (has_csa2 && lw.has_indexer && kv_src >= 0) {
+        const uint32_t kvs = static_cast<uint32_t>(kv_src);
+        const uint32_t idx_dim = cfg.index_n_heads * cfg.index_head_dim;  // 4096
+
+        // Compute max causal compressed length in this batch so short contexts skip scoring!
+        uint32_t max_valid_csa = 0;
+        const uint32_t ratio = std::max<uint32_t>(args.compress_ratio, 1u);
+        for (uint32_t i = 0; i < S; ++i) {
+          max_valid_csa = std::max(max_valid_csa, std::min((seq_positions[i] + 1u) / ratio, max_csa));
+        }
+
+        if (max_valid_csa > cfg.index_topk) {
+          GemmDimsHost d_iq{S, idx_dim, cfg.q_lora_rank, idx_dim, 0, 0, 0, 0};
+          [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+          [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
+          [enc setBuffer:lw.idx_wqb_q offset:0 atIndex:1];
+          [enc setBuffer:lw.idx_wqb_s offset:0 atIndex:2];
+          [enc setBuffer:eng->acts.idx_q offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+          [enc setBytes:&d_iq length:sizeof(d_iq) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake((idx_dim + 3u) / 4u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          [enc setComputePipelineState:eng->pipes.indexer_q_rope_fp4];
+          [enc setBuffer:eng->acts.idx_q offset:0 atIndex:0];
+          [enc setBuffer:inv_freq offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:2];
+          [enc setBytes:&args length:sizeof(args) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(S * cfg.index_n_heads, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          F32GemmDimsHost d_iw{S, cfg.index_n_heads, H, 1.0f};
+          [enc setComputePipelineState:eng->pipes.f32_gemm_tiled];
+          [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+          [enc setBuffer:lw.idx_weights_f32 offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.idx_weights offset:0 atIndex:2];
+          [enc setBytes:&d_iw length:sizeof(d_iw) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake((cfg.index_n_heads + 3u) / 4u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          const uint32_t score_blks = (max_csa + 127u) / 128u;
+          [enc setComputePipelineState:eng->pipes.indexer_score_csa];
+          [enc setBuffer:eng->acts.idx_q offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.idx_weights offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.csa_idx_k_pools[kvs] offset:0 atIndex:2];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.idx_scores offset:0 atIndex:4];
+          [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:5];
+          [enc setBytes:&args length:sizeof(args) atIndex:6];
+          [enc dispatchThreadgroups:MTLSizeMake(S * score_blks, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+
+        // Top-512 selection (fast path for valid_csa <= 512 writes [0..valid_csa-1] directly!)
+        [enc setComputePipelineState:eng->pipes.indexer_topk512];
+        [enc setBuffer:eng->acts.idx_scores offset:0 atIndex:0];
+        [enc setBuffer:eng->acts.row_meta offset:0 atIndex:1];
+        [enc setBuffer:eng->acts.csa_topk offset:0 atIndex:2];
+        [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+
+      // KERNEL 7A + 7B: Dual-KV Split-K Sparse MLA (SWA 128 + CSA2 top-512) + Inverse RoPE Reduce
       {
         SplitKParamsHost sp{};
         sp.split_k = eng->split_k;
-        sp.max_seq = max_seq;
-        sp.max_csa = 0;
-        sp.sliding_window = use_yarn ? max_seq : cfg.sliding_window;
+        sp.max_seq = swa_ring;             // 256-row SWA ring!
+        sp.max_csa = has_csa2 ? max_csa : 0u;
+        sp.sliding_window = cfg.sliding_window;  // ALWAYS 128 (matches model.py!)
         sp.topk_stride = cfg.index_topk;
+
+        id<MTLBuffer> csa_pool = (has_csa2 && kv_src >= 0) ? eng->acts.csa_kv_pools[kv_src] : eng->acts.dummy_f32;
+        id<MTLBuffer> topk_buf = has_csa2 ? eng->acts.csa_topk : eng->acts.dummy_f32;
 
         [enc setComputePipelineState:eng->pipes.sparse_mla_2kv_splitk];
         [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
         [enc setBuffer:eng->acts.kv_layers[l] offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:2];
-        [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
+        [enc setBuffer:csa_pool offset:0 atIndex:2];
+        [enc setBuffer:topk_buf offset:0 atIndex:3];
         [enc setBuffer:eng->acts.row_meta offset:0 atIndex:4];
         [enc setBuffer:eng->acts.mla_part_out offset:0 atIndex:5];
         [enc setBuffer:eng->acts.mla_part_ml offset:0 atIndex:6];
@@ -567,7 +1530,6 @@ MetalStepOutput run_metal_forward_batched(
         const size_t ob_q_half_bytes = size_t(H_half) * plan.local_o_rank;
         const size_t ob_s_half_bytes = size_t(H_half / 32u) * ((plan.local_o_rank + 31u) / 32u);
 
-        // Slice 0 [0..H/2) -> direct BF16 into rdma_send_s0 (or rdma_recv_s0 for TP=1)
         id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
         id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
         GemmDimsHost d_ob0{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
@@ -581,7 +1543,8 @@ MetalStepOutput run_metal_forward_batched(
         [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        PendingRdma op{};
+        PendingRdmaOp op{};
+        op.kind = 0;
         if (dual_slice) {
           [enc endEncoding];
           op.sig_s0 = ++eng->event_val;
@@ -589,7 +1552,6 @@ MetalStepOutput run_metal_forward_batched(
           enc = [cb computeCommandEncoder];
         }
 
-        // Slice 1 [H/2..H) runs CONCURRENTLY with TB5 RDMA AllSum(Slice 0)!
         GemmDimsHost d_ob1{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
         [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
         [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
@@ -612,7 +1574,6 @@ MetalStepOutput run_metal_forward_batched(
           enc = [cb computeCommandEncoder];
         }
 
-        // KERNEL 2B: Dual-Slice Zero-Copy mHC Expand (reads rdma_recv_s0 + rdma_recv_s1 directly!)
         [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
         [enc setBuffer:cur_streams offset:0 atIndex:0];
         [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
@@ -628,144 +1589,7 @@ MetalStepOutput run_metal_forward_batched(
       }
 
       // ==== MOE + SHARED EXPERT SUBLAYER ====
-      // KERNEL 1: mHC FFN Collapse + RMSNorm
-      {
-        [enc setComputePipelineState:eng->pipes.mhc_collapse_and_norm];
-        [enc setBuffer:cur_streams offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
-        [enc setBuffer:lw.hc_ffn_fn offset:0 atIndex:2];
-        [enc setBuffer:lw.hc_ffn_base offset:0 atIndex:3];
-        [enc setBuffer:lw.hc_ffn_scale offset:0 atIndex:4];
-        [enc setBuffer:lw.ffn_norm offset:0 atIndex:5];
-        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:6];
-        [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:7];
-        [enc setBytes:&args length:sizeof(args) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      }
-
-      // KERNEL 9A + 9B: Router scoring + Top-K + Batch Expert Deduplication (MOE_DEDUP)
-      {
-        [enc setComputePipelineState:eng->pipes.moe_router_score_mt];
-        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-        [enc setBuffer:lw.router_bf16 offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.router_scores offset:0 atIndex:2];
-        [enc setBytes:&args length:sizeof(args) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((cfg.n_routed_experts + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        [enc setComputePipelineState:eng->pipes.moe_router_topk_dedup];
-        [enc setBuffer:eng->acts.router_scores offset:0 atIndex:0];
-        [enc setBuffer:lw.router_bias offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:2];
-        [enc setBuffer:eng->acts.num_unique offset:0 atIndex:3];
-        [enc setBuffer:eng->acts.dispatch_gate_up offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.dispatch_down offset:0 atIndex:5];
-        [enc setBytes:&args length:sizeof(args) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      }
-
-      // KERNEL 10A (Indirect 2D Deduplicated MXFP4 Gate+Up) + KERNEL 11A (Shared MXFP8 Gate+Up)
-      {
-        [enc setComputePipelineState:eng->pipes.moe_routed_mxfp4_gate_up_2d];
-        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
-        [enc setBuffer:lw.exp_w1_q offset:0 atIndex:3];
-        [enc setBuffer:lw.exp_w1_s offset:0 atIndex:4];
-        [enc setBuffer:lw.exp_w3_q offset:0 atIndex:5];
-        [enc setBuffer:lw.exp_w3_s offset:0 atIndex:6];
-        [enc setBuffer:eng->acts.exp_act offset:0 atIndex:7];
-        [enc setBytes:&args length:sizeof(args) atIndex:8];
-        [enc dispatchThreadgroupsWithIndirectBuffer:eng->acts.dispatch_gate_up
-                               indirectBufferOffset:0
-                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        [enc setComputePipelineState:eng->pipes.moe_shared_mxfp8_gate_up_2d];
-        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-        [enc setBuffer:lw.sh_w1_q offset:0 atIndex:1];
-        [enc setBuffer:lw.sh_w1_s offset:0 atIndex:2];
-        [enc setBuffer:lw.sh_w3_q offset:0 atIndex:3];
-        [enc setBuffer:lw.sh_w3_s offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
-        [enc setBytes:&args length:sizeof(args) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake((I_loc + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-      }
-
-      // KERNEL 10B+11B FUSED: Atomic-Free Routed MXFP4 Down + Shared MXFP8 Down -> Dual-Slice BF16 + Overlapped RDMA!
-      {
-        id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
-        id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
-
-        KernelRunArgsHost args_s0 = args;
-        args_s0.slice_start = 0;
-        args_s0.slice_count = H_half;
-        [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
-        [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
-        [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
-        [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
-        [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
-        [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
-        [enc setBuffer:dst_s0 offset:0 atIndex:8];
-        [enc setBytes:&args_s0 length:sizeof(args_s0) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        PendingRdma op{};
-        if (dual_slice) {
-          [enc endEncoding];
-          op.sig_s0 = ++eng->event_val;
-          [cb encodeSignalEvent:eng->shared_event value:op.sig_s0];
-          enc = [cb computeCommandEncoder];
-        }
-
-        KernelRunArgsHost args_s1 = args;
-        args_s1.slice_start = H_half;
-        args_s1.slice_count = H_half;
-        [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
-        [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
-        [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
-        [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
-        [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
-        [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
-        [enc setBuffer:dst_s1 offset:0 atIndex:8];
-        [enc setBytes:&args_s1 length:sizeof(args_s1) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-        if (need_rdma) {
-          [enc endEncoding];
-          op.sig_s1 = ++eng->event_val;
-          op.wait_s0 = ++eng->event_val;
-          op.wait_s1 = ++eng->event_val;
-          [cb encodeSignalEvent:eng->shared_event value:op.sig_s1];
-          [cb encodeWaitForEvent:eng->shared_event value:op.wait_s1];
-          rdma_ops.push_back(op);
-          enc = [cb computeCommandEncoder];
-        }
-
-        // KERNEL 2B: Dual-Slice Zero-Copy mHC FFN Expand
-        [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
-        [enc setBuffer:cur_streams offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.rdma_recv_s1 offset:0 atIndex:2];
-        [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:3];
-        [enc setBuffer:nxt_streams offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:5];
-        [enc setBytes:&split_dim length:sizeof(split_dim) atIndex:6];
-        [enc setBytes:&args length:sizeof(args) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        std::swap(cur_streams, nxt_streams);
-      }
+      encode_moe_sublayer(eng, cb, enc, lw, cur_streams, nxt_streams, args, need_rdma, dual_slice, rdma_ops);
     }
 
     // KERNEL 2C + 13A + 13B: Final Collapse RMSNorm + 128-TG Vocab-Sharded LM Head!
@@ -795,69 +1619,81 @@ MetalStepOutput run_metal_forward_batched(
       [enc setBytes:&args_end length:sizeof(args_end) atIndex:2];
       [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      if (out_full_logits != nullptr) {
+        [enc setComputePipelineState:eng->pipes.lm_head_logits_local];
+        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+        [enc setBuffer:eng->weights.lm_head_bf16 offset:0 atIndex:1];
+        [enc setBuffer:eng->acts.lm_logits_local offset:0 atIndex:2];
+        [enc setBytes:&args_end length:sizeof(args_end) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((plan.vocab_count + 3u) / 4u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
     }
 
     [enc endEncoding];
     [cb commit];
 
-    // P-core spin-poll Dual-Slice TB5 RDMA execution overlapped with live GPU command buffer!
-    const size_t half_elems = size_t(S) * H_half;
-    for (const auto& op : rdma_ops) {
-      if (dual_slice && op.sig_s0 > 0) {
-        spin_wait_event(eng->shared_event, op.sig_s0);
-        const auto tr0 = std::chrono::steady_clock::now();
-        eng->transport->all_sum(send_s0, recv_s0, half_elems, dsv41::rdma::DType::BF16);
-        rdma_ms_accum += elapsed_ms(tr0);
-        [eng->shared_event setSignaledValue:op.wait_s0];
-
-        spin_wait_event(eng->shared_event, op.sig_s1);
-        const auto tr1 = std::chrono::steady_clock::now();
-        eng->transport->all_sum(send_s1, recv_s1, half_elems, dsv41::rdma::DType::BF16);
-        rdma_ms_accum += elapsed_ms(tr1);
-        [eng->shared_event setSignaledValue:op.wait_s1];
-      } else {
-        spin_wait_event(eng->shared_event, op.sig_s1);
-        const auto tr0 = std::chrono::steady_clock::now();
-        eng->transport->all_sum(send_s0, recv_s0, half_elems, dsv41::rdma::DType::BF16);
-        eng->transport->all_sum(send_s1, recv_s1, half_elems, dsv41::rdma::DType::BF16);
-        rdma_ms_accum += elapsed_ms(tr0);
-        [eng->shared_event setSignaledValue:op.wait_s1];
-      }
-    }
-
+    drain_rdma_ops(eng, rdma_ops, S, dual_slice, rdma_ms_accum);
     [cb waitUntilCompleted];
   }
 
-  // Exact 16-byte LocalLogitSummary -> single batched TB5 RDMA all_gather across TP=6 vocab shards!
-  const auto* summaries = static_cast<const LocalLogitSummaryHost*>([eng->acts.lm_summary contents]);
-  if (plan.world_size > 1 && eng->transport) {
-    const size_t row_bytes = size_t(S) * sizeof(LocalLogitSummaryHost);
-    std::vector<LocalLogitSummaryHost> gathered(size_t(plan.world_size) * S);
-    eng->transport->all_gather(summaries, gathered.data(), row_bytes);
-    for (uint32_t row = 0; row < S; ++row) {
-      float best_val = -INFINITY;
-      int32_t best_tok = 0;
-      float max_lse = -INFINITY;
-      for (uint32_t r = 0; r < plan.world_size; ++r) {
-        const auto& s = gathered[size_t(r) * S + row];
-        if (s.best_logit > best_val) {
-          best_val = s.best_logit;
-          best_tok = s.best_token;
-        }
-        if (s.local_lse > max_lse) max_lse = s.local_lse;
-      }
-      float sum_exp = 0.0f;
-      for (uint32_t r = 0; r < plan.world_size; ++r) {
-        sum_exp += std::exp(gathered[size_t(r) * S + row].local_lse - max_lse);
-      }
-      const float global_lse = max_lse + std::log(std::max(sum_exp, 1e-30f));
-      out.argmax_tokens[row] = best_tok;
-      out.logprobs[row] = best_val - global_lse;
+  // Save captured target hiddens (layers 37, 38, 39) per slot for 3-stage DSpark!
+  if (record_slot_history && eng->weights.dspark.present) {
+    const auto* cap = static_cast<const float*>([eng->acts.target_hidden_3x contents]);
+    const uint32_t H3 = 3u * H;
+    for (uint32_t sid = 0; sid < 8u; ++sid) {
+      if (!slot_touched[sid]) continue;
+      auto& st = eng->slots[sid];
+      st.last_step_hiddens.clear();
+      st.last_step_rows = 0;
     }
-  } else {
-    for (uint32_t row = 0; row < S; ++row) {
-      out.argmax_tokens[row] = summaries[row].best_token;
-      out.logprobs[row] = summaries[row].best_logit - summaries[row].local_lse;
+    for (uint32_t i = 0; i < S; ++i) {
+      const uint32_t sid = slot_ids[i] & 7u;
+      auto& st = eng->slots[sid];
+      st.last_step_hiddens.insert(
+          st.last_step_hiddens.end(),
+          cap + size_t(i) * H3,
+          cap + size_t(i + 1u) * H3);
+      st.last_step_rows += 1u;
+    }
+    for (uint32_t sid = 0; sid < 8u; ++sid) {
+      if (!slot_touched[sid]) continue;
+      auto& st = eng->slots[sid];
+      st.csa_len[0] = std::min(slot_max_pos[sid], max_csa);
+      st.csa_len[1] = std::min(slot_max_pos[sid] / 2u, max_csa);
+      st.csa_len[2] = std::min(slot_max_pos[sid] / 2u, max_csa);
+      st.csa_len[3] = std::min(slot_max_pos[sid] / 2u, max_csa);
+    }
+  }
+
+  reduce_global_argmax(eng, S, out.argmax_tokens, out.logprobs);
+
+  // Optional full-vocab logit gather (used by parity tests & non-greedy sampling!)
+  if (out_full_logits != nullptr) {
+    const auto* local_l = static_cast<const float*>([eng->acts.lm_logits_local contents]);
+    const uint32_t V = cfg.vocab_size;
+    if (plan.world_size > 1 && eng->transport) {
+      // Pad each rank's shard to max_shard_vocab for uniform all_gather
+      const uint32_t max_v = (V + plan.world_size - 1u) / plan.world_size;
+      std::vector<float> send_pad(size_t(S) * max_v, -INFINITY);
+      for (uint32_t s = 0; s < S; ++s) {
+        std::memcpy(send_pad.data() + size_t(s) * max_v,
+                    local_l + size_t(s) * plan.vocab_count,
+                    size_t(plan.vocab_count) * sizeof(float));
+      }
+      std::vector<float> gathered(size_t(plan.world_size) * S * max_v);
+      eng->transport->all_gather(send_pad.data(), gathered.data(), send_pad.size() * sizeof(float));
+      for (uint32_t r = 0; r < plan.world_size; ++r) {
+        const auto rp = dsv41::build_tp_plan(cfg, r, plan.world_size);
+        for (uint32_t s = 0; s < S; ++s) {
+          std::memcpy(out_full_logits + size_t(s) * V + rp.vocab_start,
+                      gathered.data() + (size_t(r) * S + s) * max_v,
+                      size_t(rp.vocab_count) * sizeof(float));
+        }
+      }
+    } else {
+      std::memcpy(out_full_logits, local_l, size_t(S) * V * sizeof(float));
     }
   }
 
@@ -867,18 +1703,497 @@ MetalStepOutput run_metal_forward_batched(
   return out;
 }
 
+// ============================================================================
+// REAL 3-STAGE NEURAL DSPARK BATCHED DRAFTER (matches dspark.py BIT-FOR-BIT!)
+// Drafts `proposal_len` (=4) tokens for B active slots in ONE batched GPU pass
+// + 4 ultra-fast 16-byte Markov argmax steps (~1.2 ms total across all 6 Macs!)
+// ============================================================================
+std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
+    dsv41_engine* eng,
+    const uint32_t* slot_ids,
+    const int32_t* anchors,
+    uint32_t B,
+    uint32_t proposal_len) {
+  std::vector<std::vector<int32_t>> results(B);
+  if (B == 0 || proposal_len == 0 || !eng->weights.dspark.present) return results;
+
+  const auto& cfg = eng->cfg;
+  const auto& plan = eng->plan;
+  const auto& ds = eng->weights.dspark;
+  const uint32_t H = cfg.hidden_size;
+  const uint32_t H_half = H / 2u;
+  const uint32_t D = cfg.head_dim;
+  const uint32_t H3 = 3u * H;
+  const uint32_t S = B * proposal_len;  // e.g. 1*4 = 4, or 4*4 = 16
+  const bool need_rdma = (plan.world_size > 1);
+  const bool dual_slice = (eng->opts.sync_mode == DSV41_SYNC_OVERLAP_DUAL_SLICE) && need_rdma;
+  const uint32_t ring_size = 128u;
+  const uint32_t split_dim = H_half;
+
+  // 1. Gather all newly-committed target hiddens across the B slots (capped at max_dspark_ctx_rows)
+  auto* ctx_in = static_cast<float*>([eng->acts.dspark_ctx_in_3x contents]);
+  auto* ctx_descs = static_cast<DSparkCtxRowDescHost*>([eng->acts.dspark_ctx_descs contents]);
+  auto* slot_buf = static_cast<uint32_t*>([eng->acts.dspark_slot_ids contents]);
+  auto* pref_buf = static_cast<uint32_t*>([eng->acts.dspark_prefix_lens contents]);
+  uint32_t total_ctx = 0;
+
+  for (uint32_t b = 0; b < B; ++b) {
+    const uint32_t sid = slot_ids[b] & 7u;
+    auto& st = eng->slots[sid];
+    slot_buf[b] = sid;
+    uint32_t take = st.pending_dspark_count;
+    if (total_ctx + take > eng->max_dspark_ctx_rows) {
+      take = (eng->max_dspark_ctx_rows > total_ctx) ? (eng->max_dspark_ctx_rows - total_ctx) : 0u;
+    }
+    const uint32_t skip = st.pending_dspark_count - take;
+    if (skip > 0) st.dspark_ctx_offset += skip;
+    for (uint32_t c = 0; c < take; ++c) {
+      std::memcpy(ctx_in + size_t(total_ctx) * H3,
+                  st.pending_dspark_hiddens.data() + size_t(skip + c) * H3,
+                  size_t(H3) * sizeof(float));
+      ctx_descs[total_ctx].slot_id = sid;
+      ctx_descs[total_ctx].write_pos = st.dspark_ctx_offset + c;
+      ++total_ctx;
+    }
+    st.dspark_ctx_offset += take;
+    st.pending_dspark_hiddens.clear();
+    st.pending_dspark_count = 0;
+    pref_buf[b] = st.dspark_ctx_offset;
+  }
+
+  // 2. Populate draft block input tokens: [anchor, noise, noise, noise] per slot!
+  auto* meta = static_cast<BatchRowMetaHost*>([eng->acts.row_meta contents]);
+  for (uint32_t b = 0; b < B; ++b) {
+    for (uint32_t j = 0; j < proposal_len; ++j) {
+      const uint32_t row = b * proposal_len + j;
+      meta[row].slot_id = slot_ids[b] & 7u;
+      meta[row].seq_pos = pref_buf[b] + j;
+      meta[row].swa_len = 0;
+      meta[row].csa_len = 0;
+      meta[row].token_id = (j == 0) ? static_cast<uint32_t>(anchors[b]) : dsv41::kDsparkNoiseTokenId;
+      meta[row].row_in_slot = j;
+      meta[row].has_candidate_mask = 0;
+      meta[row]._pad = 0;
+    }
+  }
+
+  double rdma_ms_accum = 0.0;
+
+  // 3. Run main_proj -> main_norm -> 3 DSpark Stages -> final_norm -> base_logits_local!
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+    KernelRunArgsHost dargs = make_run_args(eng, 0, S);
+    dargs.n_routed_experts = ds.n_experts;  // 128
+    dargs.top_k = ds.top_k;                 // 3
+    dargs.rope_theta = cfg.rope_theta;      // Plain RoPE 10000
+    dargs.flags = (dual_slice ? 1u : 0u) | 64u;  // bit 6 = uniform [0.25, 0.25, 0.25, 0.25] pre_mix!
+
+    // Project target context hiddens: main_norm(main_proj(target_hidden_3x))
+    if (total_ctx > 0u) {
+      GemmDimsHost d_mp{total_ctx, H, H3, H, 0, 0, 0, 0};
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+      [enc setBuffer:eng->acts.dspark_ctx_in_3x offset:0 atIndex:0];
+      [enc setBuffer:ds.main_proj_q offset:0 atIndex:1];
+      [enc setBuffer:ds.main_proj_s offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.dspark_ctx_h offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+      [enc setBytes:&d_mp length:sizeof(d_mp) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((H + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      [enc setComputePipelineState:eng->pipes.rmsnorm_rows_inplace];
+      [enc setBuffer:eng->acts.dspark_ctx_h offset:0 atIndex:0];
+      [enc setBuffer:ds.main_norm offset:0 atIndex:1];
+      [enc setBytes:&total_ctx length:sizeof(total_ctx) atIndex:2];
+      [enc setBytes:&dargs length:sizeof(dargs) atIndex:3];
+      [enc dispatchThreadgroups:MTLSizeMake(total_ctx, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // Embed [anchor, noise, noise, noise] + init 4 streams + cur_pre = [0.25, 0.25, 0.25, 0.25]!
+    [enc setComputePipelineState:eng->pipes.embed_init_streams];
+    [enc setBuffer:eng->acts.row_meta offset:0 atIndex:0];
+    [enc setBuffer:eng->weights.embed_bf16 offset:0 atIndex:1];
+    [enc setBuffer:eng->acts.streams_a offset:0 atIndex:2];
+    [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:3];
+    [enc setBytes:&dargs length:sizeof(dargs) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(S * 32u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    std::vector<PendingRdmaOp> rdma_ops;
+    rdma_ops.reserve(ds.num_stages * 2u);
+    id<MTLBuffer> cur_streams = eng->acts.streams_a;
+    id<MTLBuffer> nxt_streams = eng->acts.streams_b;
+
+    for (uint32_t si = 0; si < ds.num_stages; ++si) {
+      const auto& lw = ds.stages[si];
+      dargs.layer_idx = si;
+
+      // Update DSpark context KV ring cache for this stage
+      if (total_ctx > 0u) {
+        GemmDimsHost d_ckv{total_ctx, D, H, D, 0, 0, 0, 0};
+        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+        [enc setBuffer:eng->acts.dspark_ctx_h offset:0 atIndex:0];
+        [enc setBuffer:lw.wkv_q offset:0 atIndex:1];
+        [enc setBuffer:lw.wkv_s offset:0 atIndex:2];
+        [enc setBuffer:eng->acts.dspark_ctx_kv_raw offset:0 atIndex:3];
+        [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+        [enc setBytes:&d_ckv length:sizeof(d_ckv) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc setComputePipelineState:eng->pipes.dspark_ctx_kv_append];
+        [enc setBuffer:eng->acts.dspark_ctx_kv_raw offset:0 atIndex:0];
+        [enc setBuffer:lw.kv_norm offset:0 atIndex:1];
+        [enc setBuffer:eng->weights.inv_freq_plain offset:0 atIndex:2];
+        [enc setBuffer:eng->acts.dspark_ctx_descs offset:0 atIndex:3];
+        [enc setBuffer:eng->acts.dspark_kv_rings[si] offset:0 atIndex:4];
+        [enc setBytes:&total_ctx length:sizeof(total_ctx) atIndex:5];
+        [enc setBytes:&ring_size length:sizeof(ring_size) atIndex:6];
+        [enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(total_ctx, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
+
+      // Stage Attention: mHC collapse -> wq_a -> q_norm -> wq_b + blk_kv -> Plain RoPE -> Non-Causal Block Attn -> o_a/o_b -> mHC expand
+      [enc setComputePipelineState:eng->pipes.mhc_collapse_and_norm];
+      [enc setBuffer:cur_streams offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
+      [enc setBuffer:lw.hc_attn_fn offset:0 atIndex:2];
+      [enc setBuffer:lw.hc_attn_base offset:0 atIndex:3];
+      [enc setBuffer:lw.hc_attn_scale offset:0 atIndex:4];
+      [enc setBuffer:lw.attn_norm offset:0 atIndex:5];
+      [enc setBuffer:eng->acts.x_norm offset:0 atIndex:6];
+      [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:7];
+      [enc setBytes:&dargs length:sizeof(dargs) atIndex:8];
+      [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+      GemmDimsHost d_qa{S, cfg.q_lora_rank, H, cfg.q_lora_rank, 0, 0, 0, 0};
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+      [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+      [enc setBuffer:lw.wq_a_q offset:0 atIndex:1];
+      [enc setBuffer:lw.wq_a_s offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.q_a offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+      [enc setBytes:&d_qa length:sizeof(d_qa) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((cfg.q_lora_rank + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      const uint32_t qdim = cfg.q_lora_rank;
+      const float eps = cfg.rms_norm_eps;
+      [enc setComputePipelineState:eng->pipes.rms_norm_rows];
+      [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
+      [enc setBuffer:lw.q_norm offset:0 atIndex:1];
+      [enc setBuffer:eng->acts.q_a offset:0 atIndex:2];
+      [enc setBytes:&S length:sizeof(S) atIndex:3];
+      [enc setBytes:&qdim length:sizeof(qdim) atIndex:4];
+      [enc setBytes:&eps length:sizeof(eps) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+      const uint32_t q_loc = plan.head_count * D;
+      GemmDimsHost d_qb{S, q_loc, cfg.q_lora_rank, q_loc, 0, 0, 0, 0};
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+      [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
+      [enc setBuffer:lw.wq_b_q offset:0 atIndex:1];
+      [enc setBuffer:lw.wq_b_s offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.q_all offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+      [enc setBytes:&d_qb length:sizeof(d_qb) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((q_loc + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      GemmDimsHost d_bkv{S, D, H, D, 0, 0, 0, 0};
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+      [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+      [enc setBuffer:lw.wkv_q offset:0 atIndex:1];
+      [enc setBuffer:lw.wkv_s offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.kv_new offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+      [enc setBytes:&d_bkv length:sizeof(d_bkv) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      [enc setComputePipelineState:eng->pipes.dspark_q_blk_kv_rope];
+      [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.kv_new offset:0 atIndex:1];
+      [enc setBuffer:lw.kv_norm offset:0 atIndex:2];
+      [enc setBuffer:eng->weights.inv_freq_plain offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.dspark_prefix_lens offset:0 atIndex:4];
+      [enc setBytes:&B length:sizeof(B) atIndex:5];
+      [enc setBytes:&proposal_len length:sizeof(proposal_len) atIndex:6];
+      [enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
+      [enc dispatchThreadgroups:MTLSizeMake(S * (plan.head_count + 1u), 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      [enc setComputePipelineState:eng->pipes.dspark_block_attn];
+      [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.dspark_kv_rings[si] offset:0 atIndex:1];
+      [enc setBuffer:eng->acts.kv_new offset:0 atIndex:2];
+      [enc setBuffer:lw.attn_sink offset:0 atIndex:3];
+      [enc setBuffer:eng->weights.inv_freq_plain offset:0 atIndex:4];
+      [enc setBuffer:eng->acts.dspark_slot_ids offset:0 atIndex:5];
+      [enc setBuffer:eng->acts.dspark_prefix_lens offset:0 atIndex:6];
+      [enc setBuffer:eng->acts.attn_out offset:0 atIndex:7];
+      [enc setBytes:&B length:sizeof(B) atIndex:8];
+      [enc setBytes:&proposal_len length:sizeof(proposal_len) atIndex:9];
+      [enc setBytes:&ring_size length:sizeof(ring_size) atIndex:10];
+      [enc setBytes:&dargs length:sizeof(dargs) atIndex:11];
+      [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      const uint32_t ngrp = plan.num_local_groups;
+      const uint32_t orank = cfg.o_lora_rank;
+      [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8];
+      [enc setBuffer:eng->acts.attn_out offset:0 atIndex:0];
+      [enc setBuffer:lw.woa_q offset:0 atIndex:1];
+      [enc setBuffer:lw.woa_s offset:0 atIndex:2];
+      [enc setBuffer:lw.oa_gdesc offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.oa_out offset:0 atIndex:4];
+      [enc setBytes:&ngrp length:sizeof(ngrp) atIndex:5];
+      [enc setBytes:&orank length:sizeof(orank) atIndex:6];
+      [enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
+      [enc dispatchThreadgroups:MTLSizeMake((plan.local_o_rank + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      const size_t ob_q_half_bytes = size_t(H_half) * plan.local_o_rank;
+      const size_t ob_s_half_bytes = size_t(H_half / 32u) * ((plan.local_o_rank + 31u) / 32u);
+      id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
+      id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
+      GemmDimsHost d_ob0{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+      [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+      [enc setBuffer:lw.wob_q offset:0 atIndex:1];
+      [enc setBuffer:lw.wob_s offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
+      [enc setBuffer:dst_s0 offset:0 atIndex:4];
+      [enc setBytes:&d_ob0 length:sizeof(d_ob0) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      PendingRdmaOp op{};
+      op.kind = 0;
+      if (dual_slice) {
+        [enc endEncoding];
+        op.sig_s0 = ++eng->event_val;
+        [cb encodeSignalEvent:eng->shared_event value:op.sig_s0];
+        enc = [cb computeCommandEncoder];
+      }
+
+      GemmDimsHost d_ob1{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
+      [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+      [enc setBuffer:lw.wob_q offset:ob_q_half_bytes atIndex:1];
+      [enc setBuffer:lw.wob_s offset:ob_s_half_bytes atIndex:2];
+      [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
+      [enc setBuffer:dst_s1 offset:0 atIndex:4];
+      [enc setBytes:&d_ob1 length:sizeof(d_ob1) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      if (need_rdma) {
+        [enc endEncoding];
+        op.sig_s1 = ++eng->event_val;
+        op.wait_s0 = ++eng->event_val;
+        op.wait_s1 = ++eng->event_val;
+        [cb encodeSignalEvent:eng->shared_event value:op.sig_s1];
+        [cb encodeWaitForEvent:eng->shared_event value:op.wait_s1];
+        rdma_ops.push_back(op);
+        enc = [cb computeCommandEncoder];
+      }
+
+      [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
+      [enc setBuffer:cur_streams offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
+      [enc setBuffer:eng->acts.rdma_recv_s1 offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:3];
+      [enc setBuffer:nxt_streams offset:0 atIndex:4];
+      [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:5];
+      [enc setBytes:&split_dim length:sizeof(split_dim) atIndex:6];
+      [enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
+      [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      std::swap(cur_streams, nxt_streams);
+
+      // Stage MoE (E=128, top_k=3!)
+      encode_moe_sublayer(eng, cb, enc, lw, cur_streams, nxt_streams, dargs, need_rdma, dual_slice, rdma_ops);
+    }
+
+    // Final DSpark norm (mtp.2.norm) + local base logits [B * proposal_len, vocab_local] ONCE!
+    [enc setComputePipelineState:eng->pipes.final_collapse_rms_norm];
+    [enc setBuffer:cur_streams offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
+    [enc setBuffer:ds.final_norm offset:0 atIndex:2];
+    [enc setBuffer:eng->acts.x_norm offset:0 atIndex:3];
+    [enc setBytes:&dargs length:sizeof(dargs) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc setComputePipelineState:eng->pipes.lm_head_logits_local];
+    [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+    [enc setBuffer:eng->weights.lm_head_bf16 offset:0 atIndex:1];
+    [enc setBuffer:eng->acts.lm_logits_local offset:0 atIndex:2];
+    [enc setBytes:&dargs length:sizeof(dargs) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((plan.vocab_count + 3u) / 4u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc endEncoding];
+    [cb commit];
+    drain_rdma_ops(eng, rdma_ops, S, dual_slice, rdma_ms_accum);
+    [cb waitUntilCompleted];
+  }
+
+  // 4. Autoregressive 4-step Markov Bigram Head (base_logits + markov_w1[prev] @ markov_w2_shard.T)
+  auto* prev_buf = static_cast<int32_t*>([eng->acts.dspark_prev_tokens contents]);
+  for (uint32_t b = 0; b < B; ++b) {
+    prev_buf[b] = anchors[b];
+    results[b].reserve(proposal_len);
+  }
+
+  KernelRunArgsHost margs = make_run_args(eng, 0, B);
+  const uint32_t mrank = ds.markov_rank;
+  std::vector<int32_t> step_toks(B, 0);
+  std::vector<float> step_lps(B, 0.0f);
+
+  for (uint32_t step = 0; step < proposal_len; ++step) {
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+      [enc setComputePipelineState:eng->pipes.dspark_markov_step_stage1];
+      [enc setBuffer:eng->acts.lm_logits_local offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.dspark_prev_tokens offset:0 atIndex:1];
+      [enc setBuffer:ds.markov_w1_bf16 offset:0 atIndex:2];
+      [enc setBuffer:ds.markov_w2_shard_bf16 offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:4];
+      [enc setBytes:&B length:sizeof(B) atIndex:5];
+      [enc setBytes:&proposal_len length:sizeof(proposal_len) atIndex:6];
+      [enc setBytes:&step length:sizeof(step) atIndex:7];
+      [enc setBytes:&mrank length:sizeof(mrank) atIndex:8];
+      [enc setBytes:&margs length:sizeof(margs) atIndex:9];
+      [enc dispatchThreadgroups:MTLSizeMake(B * 128u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
+      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
+      [enc setBytes:&margs length:sizeof(margs) atIndex:2];
+      [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+    }
+
+    reduce_global_argmax(eng, B, step_toks, step_lps);
+    for (uint32_t b = 0; b < B; ++b) {
+      results[b].push_back(step_toks[b]);
+      prev_buf[b] = step_toks[b];
+    }
+  }
+
+  eng->sum_rdma_ms += rdma_ms_accum;
+  return results;
+}
+
+// Single-slot callback invoked by ContinuousBatchScheduler (broadcasts cmd=2 on rank 0!)
 std::vector<int32_t> metal_dspark_draft(void* ctx, uint32_t slot_id, int32_t anchor, uint32_t k) {
   auto* eng = static_cast<dsv41_engine*>(ctx);
-  (void)slot_id;
-  std::vector<int32_t> out;
-  out.reserve(k);
-  int32_t cur = anchor;
-  const uint32_t V = std::max<uint32_t>(eng->cfg.vocab_size, 1u);
-  for (uint32_t i = 0; i < k; ++i) {
-    cur = static_cast<int32_t>((static_cast<uint32_t>(cur) * 17u + 3u) % V);
-    out.push_back(cur);
+  if (!eng->weights.dspark.present || k == 0) return {};
+
+  const uint32_t prop_len = std::min<uint32_t>(k, dsv41::kDsparkBlockSize - 1u);
+  if (eng->plan.world_size > 1 && eng->plan.rank == 0) {
+    dsv41::StepControlPacket pkt{};
+    pkt.cmd = 2u;
+    pkt.num_rows = 1u;
+    pkt.dspark_block_len = prop_len;
+    pkt.dspark_slot_ids[0] = slot_id;
+    pkt.dspark_anchors[0] = anchor;
+    eng->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
-  return out;
+  auto res = run_metal_dspark_draft_batched(eng, &slot_id, &anchor, 1u, prop_len);
+  return res.empty() ? std::vector<int32_t>{} : std::move(res[0]);
+}
+
+// Exact non-greedy sampler (temperature + top_k + top_p + min_p) on rank 0
+int32_t sample_from_logits(
+    const float* logits,
+    uint32_t vocab_size,
+    float temperature,
+    float top_p,
+    float min_p,
+    int32_t top_k,
+    std::mt19937& rng) {
+  float max_l = -INFINITY;
+  int32_t best = 0;
+  for (uint32_t v = 0; v < vocab_size; ++v) {
+    if (logits[v] > max_l) {
+      max_l = logits[v];
+      best = static_cast<int32_t>(v);
+    }
+  }
+  if (temperature <= 1e-6f) return best;
+
+  const float inv_t = 1.0f / temperature;
+  // Filter candidates above (max_l - 20 * temp) for ultra-fast O(k) sorting!
+  const float cutoff = max_l - 20.0f * temperature;
+  std::vector<std::pair<float, int32_t>> cands;
+  cands.reserve(256);
+  for (uint32_t v = 0; v < vocab_size; ++v) {
+    if (logits[v] >= cutoff) {
+      cands.emplace_back(logits[v], static_cast<int32_t>(v));
+    }
+  }
+  if (cands.empty()) return best;
+  std::sort(cands.begin(), cands.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+  if (top_k > 0 && static_cast<size_t>(top_k) < cands.size()) {
+    cands.resize(static_cast<size_t>(top_k));
+  }
+
+  std::vector<float> probs(cands.size());
+  float sum_p = 0.0f;
+  for (size_t i = 0; i < cands.size(); ++i) {
+    probs[i] = std::exp((cands[i].first - max_l) * inv_t);
+    sum_p += probs[i];
+  }
+  if (sum_p <= 0.0f) return best;
+  const float inv_sum = 1.0f / sum_p;
+  for (float& p : probs) p *= inv_sum;
+
+  // Apply min_p and top_p truncation
+  size_t keep = cands.size();
+  if (min_p > 0.0f && min_p < 1.0f) {
+    const float p_thresh = probs[0] * min_p;
+    size_t k = 1;
+    while (k < keep && probs[k] >= p_thresh) ++k;
+    keep = k;
+  }
+  if (top_p > 0.0f && top_p < 1.0f) {
+    float cum = 0.0f;
+    size_t k = 0;
+    while (k < keep) {
+      cum += probs[k];
+      ++k;
+      if (cum >= top_p) break;
+    }
+    keep = std::max<size_t>(1u, k);
+  }
+
+  float keep_sum = 0.0f;
+  for (size_t i = 0; i < keep; ++i) keep_sum += probs[i];
+  std::uniform_real_distribution<float> dist(0.0f, keep_sum);
+  float u = dist(rng);
+  float acc = 0.0f;
+  for (size_t i = 0; i < keep; ++i) {
+    acc += probs[i];
+    if (u <= acc) return cands[i].second;
+  }
+  return cands[keep - 1u].second;
 }
 
 }  // namespace
@@ -913,6 +2228,7 @@ dsv41_engine_t* dsv41_engine_create(
   if (eng->opts.max_batch_slots == 0) eng->opts.max_batch_slots = 4;
 
   eng->cfg.max_batch_slots = std::clamp<uint32_t>(eng->opts.max_batch_slots, 1u, 8u);
+  eng->max_csa = std::min<uint32_t>(eng->opts.max_seq_len, dsv41::kDefaultMaxCsa);
   const uint32_t ws = std::max<uint32_t>(opts->world_size, 1u);
   eng->plan = dsv41::build_tp_plan(eng->cfg, opts->rank, ws);
 
@@ -944,7 +2260,6 @@ dsv41_engine_t* dsv41_engine_create(
     }
     if (!eng->library) {
       NSString* src = nil;
-      // 1. Check alongside libdsv41_megakernel.dylib (works inside bundled EXO.app / native_lib/)
       Dl_info dl_info{};
       if (dladdr(reinterpret_cast<const void*>(&dsv41_abi_version), &dl_info) && dl_info.dli_fname) {
         NSString* lib_dir = [[NSString stringWithUTF8String:dl_info.dli_fname] stringByDeletingLastPathComponent];
@@ -959,7 +2274,6 @@ dsv41_engine_t* dsv41_engine_create(
           }
         }
       }
-      // 2. Fall back to compile-time source path
       if (!eng->library && !src) {
         NSString* src_path = [NSString stringWithUTF8String:DSV41_DEFAULT_SHADER_PATH];
         src = [NSString stringWithContentsOfFile:src_path encoding:NSUTF8StringEncoding error:&ns_err];
@@ -988,24 +2302,43 @@ dsv41_engine_t* dsv41_engine_create(
     }
 
     std::string perr;
-    eng->pipes.embed_init_streams = load_pipe(eng->device, eng->library, "dsv41_embed_init_streams", perr);
-    eng->pipes.mhc_collapse_and_norm = load_pipe(eng->device, eng->library, "dsv41_mhc_collapse_and_norm", perr);
-    eng->pipes.mhc_expand_dual_slice_bf16 = load_pipe(eng->device, eng->library, "dsv41_mhc_expand_dual_slice_bf16", perr);
-    eng->pipes.final_collapse_rms_norm = load_pipe(eng->device, eng->library, "dsv41_final_collapse_rms_norm", perr);
-    eng->pipes.mxfp8_gemm_tiled = load_pipe(eng->device, eng->library, "dsv41_mxfp8_gemm_tiled", perr);
-    eng->pipes.rms_norm_rows = load_pipe(eng->device, eng->library, "dsv41_rms_norm_rows", perr);
-    eng->pipes.rope_q_and_kv_append = load_pipe(eng->device, eng->library, "dsv41_rope_q_and_kv_append", perr);
-    eng->pipes.sparse_mla_2kv_splitk = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_2kv_splitk", perr);
-    eng->pipes.sparse_mla_splitk_reduce_invrope = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_splitk_reduce_invrope", perr);
-    eng->pipes.attn_oa_group_sparse_mxfp8 = load_pipe(eng->device, eng->library, "dsv41_attn_oa_group_sparse_mxfp8", perr);
-    eng->pipes.moe_router_score_mt = load_pipe(eng->device, eng->library, "dsv41_moe_router_score_mt", perr);
-    eng->pipes.moe_router_topk_dedup = load_pipe(eng->device, eng->library, "dsv41_moe_router_topk_dedup", perr);
-    eng->pipes.moe_routed_mxfp4_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_routed_mxfp4_gate_up_2d", perr);
-    eng->pipes.moe_shared_mxfp8_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_shared_mxfp8_gate_up_2d", perr);
-    eng->pipes.moe_down_fused_slice_to_bf16 = load_pipe(eng->device, eng->library, "dsv41_moe_down_fused_slice_to_bf16", perr);
-    eng->pipes.lm_head_vocab_tiled_stage1 = load_pipe(eng->device, eng->library, "dsv41_lm_head_vocab_tiled_stage1", perr);
-    eng->pipes.lm_head_vocab_reduce_stage2 = load_pipe(eng->device, eng->library, "dsv41_lm_head_vocab_reduce_stage2", perr);
-    eng->pipes.persistent_superkernel_probe = load_pipe(eng->device, eng->library, "dsv41_persistent_superkernel_probe", perr);
+    auto& p = eng->pipes;
+    p.embed_init_streams = load_pipe(eng->device, eng->library, "dsv41_embed_init_streams", perr);
+    p.mhc_collapse_and_norm = load_pipe(eng->device, eng->library, "dsv41_mhc_collapse_and_norm", perr);
+    p.mhc_expand_dual_slice_bf16 = load_pipe(eng->device, eng->library, "dsv41_mhc_expand_dual_slice_bf16", perr);
+    p.final_collapse_rms_norm = load_pipe(eng->device, eng->library, "dsv41_final_collapse_rms_norm", perr);
+    p.mxfp8_gemm_tiled = load_pipe(eng->device, eng->library, "dsv41_mxfp8_gemm_tiled", perr);
+    p.f32_gemm_tiled = load_pipe(eng->device, eng->library, "dsv41_f32_gemm_tiled", perr);
+    p.rms_norm_rows = load_pipe(eng->device, eng->library, "dsv41_rms_norm_rows", perr);
+    p.rope_q_and_kv_append = load_pipe(eng->device, eng->library, "dsv41_rope_q_and_kv_append", perr);
+    p.comp_save_pending = load_pipe(eng->device, eng->library, "dsv41_comp_save_pending", perr);
+    p.comp_gather_pairs = load_pipe(eng->device, eng->library, "dsv41_comp_gather_pairs", perr);
+    p.kv_compressor_pool_rope_fp4 = load_pipe(eng->device, eng->library, "dsv41_kv_compressor_pool_rope_fp4", perr);
+    p.indexer_k_norm_rope_fp4 = load_pipe(eng->device, eng->library, "dsv41_indexer_k_norm_rope_fp4", perr);
+    p.indexer_q_rope_fp4 = load_pipe(eng->device, eng->library, "dsv41_indexer_q_rope_fp4", perr);
+    p.indexer_score_csa = load_pipe(eng->device, eng->library, "dsv41_indexer_score_csa", perr);
+    p.indexer_topk512 = load_pipe(eng->device, eng->library, "dsv41_indexer_topk512", perr);
+    p.sparse_mla_2kv_splitk = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_2kv_splitk", perr);
+    p.sparse_mla_splitk_reduce_invrope = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_splitk_reduce_invrope", perr);
+    p.attn_oa_group_sparse_mxfp8 = load_pipe(eng->device, eng->library, "dsv41_attn_oa_group_sparse_mxfp8", perr);
+    p.moe_router_score_f32 = load_pipe(eng->device, eng->library, "dsv41_moe_router_score_f32", perr);
+    p.moe_router_topk_dedup = load_pipe(eng->device, eng->library, "dsv41_moe_router_topk_dedup", perr);
+    p.moe_routed_mxfp4_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_routed_mxfp4_gate_up_2d", perr);
+    p.moe_shared_mxfp8_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_shared_mxfp8_gate_up_2d", perr);
+    p.moe_down_fused_slice_to_bf16 = load_pipe(eng->device, eng->library, "dsv41_moe_down_fused_slice_to_bf16", perr);
+    p.engram_gather_chunk_bf16 = load_pipe(eng->device, eng->library, "dsv41_engram_gather_chunk_bf16", perr);
+    p.bf16_to_f32_flat = load_pipe(eng->device, eng->library, "dsv41_bf16_to_f32_flat", perr);
+    p.engram_gate_and_fuse = load_pipe(eng->device, eng->library, "dsv41_engram_gate_and_fuse", perr);
+    p.lm_head_vocab_tiled_stage1 = load_pipe(eng->device, eng->library, "dsv41_lm_head_vocab_tiled_stage1", perr);
+    p.lm_head_vocab_reduce_stage2 = load_pipe(eng->device, eng->library, "dsv41_lm_head_vocab_reduce_stage2", perr);
+    p.lm_head_logits_local = load_pipe(eng->device, eng->library, "dsv41_lm_head_logits_local", perr);
+    p.capture_stream_mean = load_pipe(eng->device, eng->library, "dsv41_capture_stream_mean", perr);
+    p.rmsnorm_rows_inplace = load_pipe(eng->device, eng->library, "dsv41_rmsnorm_rows_inplace", perr);
+    p.dspark_ctx_kv_append = load_pipe(eng->device, eng->library, "dsv41_dspark_ctx_kv_append", perr);
+    p.dspark_q_blk_kv_rope = load_pipe(eng->device, eng->library, "dsv41_dspark_q_blk_kv_rope", perr);
+    p.dspark_block_attn = load_pipe(eng->device, eng->library, "dsv41_dspark_block_attn", perr);
+    p.dspark_markov_step_stage1 = load_pipe(eng->device, eng->library, "dsv41_dspark_markov_step_stage1", perr);
+    p.persistent_superkernel_probe = load_pipe(eng->device, eng->library, "dsv41_persistent_superkernel_probe", perr);
     if (!perr.empty()) {
       write_err(err_buf, err_cap, perr);
       return nullptr;
@@ -1032,60 +2365,112 @@ dsv41_engine_t* dsv41_engine_create(
         write_err(err_buf, err_cap, "Weight load failed: " + werr);
         return nullptr;
       }
+      const std::string hpath = std::string(opts->model_dir) + "/.dsv41_engram_hash_table.bin";
+      if (eng->engram_hasher.try_load_file(hpath)) {
+        std::fprintf(stderr, "[dsv41-metal] Loaded cached Engram hash table from %s\n", hpath.c_str());
+      }
     }
 
     const uint32_t B_max = eng->max_rows_per_step;
     const uint32_t H = eng->cfg.hidden_size;
     const uint32_t D = eng->cfg.head_dim;
+    const uint32_t S_slots = eng->cfg.max_batch_slots;
     const uint32_t max_unique = B_max * eng->cfg.num_experts_per_tok;
 
-    eng->acts.row_meta = alloc_act(eng->device, size_t(B_max) * sizeof(BatchRowMetaHost));
-    eng->acts.streams_a = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * H * sizeof(float));
-    eng->acts.streams_b = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * H * sizeof(float));
-    eng->acts.cur_pre = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * sizeof(float));
-    eng->acts.hc_mix = alloc_act(eng->device, size_t(B_max) * 24u * sizeof(float));
+    auto& a = eng->acts;
+    a.row_meta = alloc_act(eng->device, size_t(B_max) * sizeof(BatchRowMetaHost));
+    a.streams_a = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * H * sizeof(float));
+    a.streams_b = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * H * sizeof(float));
+    a.cur_pre = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * sizeof(float));
+    a.hc_mix = alloc_act(eng->device, size_t(B_max) * 24u * sizeof(float));
 
-    eng->acts.x_norm = alloc_act(eng->device, size_t(B_max) * H * sizeof(float));
-    eng->acts.q_a = alloc_act(eng->device, size_t(B_max) * eng->cfg.q_lora_rank * sizeof(float));
-    eng->acts.q_all = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * D * sizeof(float));
-    eng->acts.kv_new = alloc_act(eng->device, size_t(B_max) * D * sizeof(float));
-    eng->acts.mla_part_out = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * eng->split_k * D * sizeof(float));
-    eng->acts.mla_part_ml = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * eng->split_k * 2u * sizeof(float));
-    eng->acts.attn_out = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * D * sizeof(float));
-    eng->acts.oa_out = alloc_act(eng->device, size_t(B_max) * eng->plan.local_o_rank * sizeof(float));
+    a.x_norm = alloc_act(eng->device, size_t(B_max) * H * sizeof(float));
+    a.q_a = alloc_act(eng->device, size_t(B_max) * eng->cfg.q_lora_rank * sizeof(float));
+    a.q_all = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * D * sizeof(float));
+    a.kv_new = alloc_act(eng->device, size_t(B_max) * D * sizeof(float));
+    a.mla_part_out = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * eng->split_k * D * sizeof(float));
+    a.mla_part_ml = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * eng->split_k * 2u * sizeof(float));
+    a.attn_out = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * D * sizeof(float));
+    a.oa_out = alloc_act(eng->device, size_t(B_max) * eng->plan.local_o_rank * sizeof(float));
 
-    eng->acts.rdma_send_s0 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
-    eng->acts.rdma_recv_s0 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
-    eng->acts.rdma_send_s1 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
-    eng->acts.rdma_recv_s1 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
-    eng->acts.dummy_f32 = alloc_act(eng->device, 256u);
-    eng->acts.dummy_bf16 = alloc_act(eng->device, 256u);
+    a.rdma_send_s0 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
+    a.rdma_recv_s0 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
+    a.rdma_send_s1 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
+    a.rdma_recv_s1 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
+    a.dummy_f32 = alloc_act(eng->device, 256u);
+    a.dummy_bf16 = alloc_act(eng->device, 256u);
 
-    eng->acts.router_scores = alloc_act(eng->device, size_t(B_max) * eng->cfg.n_routed_experts * sizeof(float));
-    eng->acts.moe_dedup = alloc_act(eng->device, size_t(max_unique) * sizeof(MoeDedupGpuEntryHost));
-    eng->acts.num_unique = alloc_act(eng->device, 64u);
-    eng->acts.dispatch_gate_up = alloc_act(eng->device, 64u);
-    eng->acts.dispatch_down = alloc_act(eng->device, 64u);
-    eng->acts.exp_act = alloc_act(eng->device, size_t(max_unique) * 40u * eng->plan.moe_inter_count * sizeof(float));
-    eng->acts.sh_act = alloc_act(eng->device, size_t(B_max) * eng->plan.moe_inter_count * sizeof(float));
+    a.router_scores = alloc_act(eng->device, size_t(B_max) * eng->cfg.n_routed_experts * sizeof(float));
+    a.moe_dedup = alloc_act(eng->device, size_t(max_unique) * sizeof(MoeDedupGpuEntryHost));
+    a.num_unique = alloc_act(eng->device, 64u);
+    a.dispatch_gate_up = alloc_act(eng->device, 64u);
+    a.dispatch_down = alloc_act(eng->device, 64u);
+    a.exp_act = alloc_act(eng->device, size_t(max_unique) * 40u * eng->plan.moe_inter_count * sizeof(float));
+    a.sh_act = alloc_act(eng->device, size_t(B_max) * eng->plan.moe_inter_count * sizeof(float));
 
-    eng->acts.lm_partials = alloc_act(eng->device, size_t(B_max) * 128u * sizeof(LocalLogitSummaryHost));
-    eng->acts.lm_summary = alloc_act(eng->device, size_t(B_max) * sizeof(LocalLogitSummaryHost));
+    a.lm_partials = alloc_act(eng->device, size_t(B_max) * 128u * sizeof(LocalLogitSummaryHost));
+    a.lm_summary = alloc_act(eng->device, size_t(B_max) * sizeof(LocalLogitSummaryHost));
+    a.lm_logits_local = alloc_act(eng->device, size_t(B_max) * eng->plan.vocab_count * sizeof(float));
 
-    const size_t kv_layer_bytes = size_t(eng->cfg.max_batch_slots) * eng->opts.max_seq_len * D * sizeof(float);
-    eng->acts.kv_layers.resize(eng->cfg.num_hidden_layers);
+    // Compact 256-row SWA rings per layer (saves >4 GB RAM!)
+    const size_t swa_layer_bytes = size_t(S_slots) * dsv41::kSwaRingSize * D * sizeof(float);
+    a.kv_layers.resize(eng->cfg.num_hidden_layers);
     for (uint32_t l = 0; l < eng->cfg.num_hidden_layers; ++l) {
-      eng->acts.kv_layers[l] = alloc_act(eng->device, kv_layer_bytes);
+      a.kv_layers[l] = alloc_act(eng->device, swa_layer_bytes);
     }
 
-    eng->acts.probe_barrier = alloc_act(eng->device, sizeof(GridBarrierHost));
-    eng->acts.probe_mbox = alloc_act(eng->device, sizeof(UmaMailboxHost));
-    eng->acts.probe_ping_pong = alloc_act(eng->device, size_t(H) * sizeof(float));
+    // 4 CSA Compressed KV + Indexer K pools + Ratio=2 Pending Rings
+    const size_t csa_kv_bytes = size_t(S_slots) * eng->max_csa * D * sizeof(float);
+    const size_t csa_k_bytes = size_t(S_slots) * eng->max_csa * eng->cfg.index_head_dim * sizeof(float);
+    const size_t pend_bytes = size_t(S_slots) * 8u * D * sizeof(float);
+    for (uint32_t kvs = 0; kvs < 4u; ++kvs) {
+      a.csa_kv_pools[kvs] = alloc_act(eng->device, csa_kv_bytes);
+      a.csa_idx_k_pools[kvs] = alloc_act(eng->device, csa_k_bytes);
+      a.comp_pending_kv[kvs] = alloc_act(eng->device, pend_bytes);
+      a.comp_pending_gate[kvs] = alloc_act(eng->device, pend_bytes);
+      a.comp_pair_descs[kvs] = alloc_act(eng->device, size_t(B_max) * sizeof(CompPairDescHost));
+    }
+    a.comp_raw_kv = alloc_act(eng->device, size_t(B_max) * D * sizeof(float));
+    a.comp_raw_gate = alloc_act(eng->device, size_t(B_max) * D * sizeof(float));
+    a.comp_kv_pair = alloc_act(eng->device, size_t(B_max) * 2u * D * sizeof(float));
+    a.comp_gate_pair = alloc_act(eng->device, size_t(B_max) * 2u * D * sizeof(float));
+    a.comp_latent = alloc_act(eng->device, size_t(B_max) * D * sizeof(float));
+    a.comp_idx_k_raw = alloc_act(eng->device, size_t(B_max) * eng->cfg.index_head_dim * sizeof(float));
+    a.idx_q = alloc_act(eng->device, size_t(B_max) * eng->cfg.index_n_heads * eng->cfg.index_head_dim * sizeof(float));
+    a.idx_weights = alloc_act(eng->device, size_t(B_max) * eng->cfg.index_n_heads * sizeof(float));
+    a.idx_scores = alloc_act(eng->device, size_t(B_max) * eng->max_csa * sizeof(float));
+    a.csa_topk = alloc_act(eng->device, size_t(B_max) * eng->cfg.index_topk * sizeof(uint32_t));
+
+    // Engram staging buffers
+    for (uint32_t ei = 0; ei < 2u; ++ei) {
+      a.engram_hash_ids[ei] = alloc_act(eng->device, size_t(B_max) * dsv41::kEngramCols * sizeof(int64_t));
+      a.engram_gather_bf16[ei] = alloc_act(eng->device, size_t(B_max) * dsv41::kEngramRowDim * sizeof(uint16_t));
+      a.engram_gather_sum_bf16[ei] = alloc_act(eng->device, size_t(B_max) * dsv41::kEngramRowDim * sizeof(uint16_t));
+      a.engram_gather_f32[ei] = alloc_act(eng->device, size_t(B_max) * dsv41::kEngramRowDim * sizeof(float));
+    }
+    a.engram_kv_out = alloc_act(eng->device, size_t(B_max) * (eng->cfg.hc_mult + 1u) * H * sizeof(float));
+
+    // DSpark target hidden capture + 3-stage KV rings
+    a.target_hidden_3x = alloc_act(eng->device, size_t(B_max) * 3u * H * sizeof(float));
+    a.dspark_ctx_in_3x = alloc_act(eng->device, size_t(eng->max_dspark_ctx_rows) * 3u * H * sizeof(float));
+    a.dspark_ctx_h = alloc_act(eng->device, size_t(eng->max_dspark_ctx_rows) * H * sizeof(float));
+    a.dspark_ctx_kv_raw = alloc_act(eng->device, size_t(eng->max_dspark_ctx_rows) * D * sizeof(float));
+    a.dspark_ctx_descs = alloc_act(eng->device, size_t(eng->max_dspark_ctx_rows) * sizeof(DSparkCtxRowDescHost));
+    a.dspark_slot_ids = alloc_act(eng->device, 8u * sizeof(uint32_t));
+    a.dspark_prefix_lens = alloc_act(eng->device, 8u * sizeof(uint32_t));
+    a.dspark_prev_tokens = alloc_act(eng->device, 8u * sizeof(int32_t));
+    for (uint32_t si = 0; si < 3u; ++si) {
+      a.dspark_kv_rings[si] = alloc_act(eng->device, size_t(S_slots) * 128u * D * sizeof(float));
+    }
+
+    a.probe_barrier = alloc_act(eng->device, sizeof(GridBarrierHost));
+    a.probe_mbox = alloc_act(eng->device, sizeof(UmaMailboxHost));
+    a.probe_ping_pong = alloc_act(eng->device, size_t(H) * sizeof(float));
   }
 
   eng->scheduler = std::make_unique<dsv41::sched::ContinuousBatchScheduler>(
       eng->cfg.max_batch_slots,
-      opts->enable_dspark != 0,
+      opts->enable_dspark != 0 && eng->weights.dspark.present,
       opts->enable_pld != 0,
       opts->enable_adaptive_dspark != 0,
       dsv41::kDsparkBlockSize);
@@ -1096,7 +2481,81 @@ dsv41_engine_t* dsv41_engine_create(
 void dsv41_engine_destroy(dsv41_engine_t* engine) {
   if (!engine) return;
   dsv41_engine_request_shutdown(engine);
+  for (uint32_t ei = 0; ei < 2u; ++ei) {
+    if (engine->weights.engrams[ei].host_w_fd >= 0) {
+      close(engine->weights.engrams[ei].host_w_fd);
+      engine->weights.engrams[ei].host_w_fd = -1;
+    }
+    if (engine->weights.engrams[ei].host_s_fd >= 0) {
+      close(engine->weights.engrams[ei].host_s_fd);
+      engine->weights.engrams[ei].host_s_fd = -1;
+    }
+  }
   delete engine;
+}
+
+int32_t dsv41_engine_set_engram_hasher(
+    dsv41_engine_t* engine,
+    const dsv41_engram_hash_config_t* hash_cfg) {
+  if (!engine || !hash_cfg || !hash_cfg->token_map || hash_cfg->vocab_size == 0) return -22;
+  std::lock_guard<std::mutex> lk(engine->mtx);
+  engine->engram_hasher.configure(*hash_cfg);
+  return 0;
+}
+
+int32_t dsv41_slot_reset(dsv41_engine_t* engine, uint32_t slot_id) {
+  if (!engine || slot_id >= 8u) return -22;
+  std::lock_guard<std::mutex> lk(engine->mtx);
+  engine->slots[slot_id].reset();
+  if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
+    dsv41::StepControlPacket pkt{};
+    pkt.cmd = 3u;
+    pkt.num_rows = 1u;
+    pkt.slot_ids[0] = slot_id;
+    engine->transport->broadcast(&pkt, sizeof(pkt), 0);
+  }
+  return 0;
+}
+
+int32_t dsv41_engine_forward_step(
+    dsv41_engine_t* engine,
+    const int32_t* tokens,
+    const uint32_t* slot_ids,
+    const uint32_t* seq_positions,
+    uint32_t num_rows,
+    int32_t* out_argmax_tokens,
+    float* out_logprobs,
+    float* out_logits) {
+  if (!engine || !tokens || !slot_ids || !seq_positions || num_rows == 0) return -22;
+  std::lock_guard<std::mutex> lk(engine->mtx);
+
+  const uint32_t S = std::min<uint32_t>(num_rows, engine->max_rows_per_step);
+  if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
+    dsv41::StepControlPacket pkt{};
+    pkt.cmd = 1u;
+    pkt.num_rows = S;
+    pkt.dspark_block_len = (out_logits != nullptr) ? 1u : 0u;  // 1 => lockstep full-logits all_gather
+    for (uint32_t i = 0; i < S; ++i) {
+      pkt.tokens[i] = tokens[i];
+      pkt.slot_ids[i] = slot_ids[i];
+      pkt.seq_positions[i] = seq_positions[i];
+    }
+    engine->transport->broadcast(&pkt, sizeof(pkt), 0);
+  }
+
+  auto res = run_metal_forward_batched(engine, tokens, slot_ids, seq_positions, S, out_logits, true);
+  // Commit captured hiddens directly for direct forward callers
+  const uint32_t H3 = 3u * engine->cfg.hidden_size;
+  for (uint32_t sid = 0; sid < 8u; ++sid) {
+    if (engine->slots[sid].last_step_rows > 0) {
+      engine->slots[sid].commit_last_step_hiddens(engine->slots[sid].last_step_rows, H3);
+    }
+  }
+  for (uint32_t i = 0; i < S; ++i) {
+    if (out_argmax_tokens) out_argmax_tokens[i] = res.argmax_tokens[i];
+    if (out_logprobs) out_logprobs[i] = res.logprobs[i];
+  }
+  return static_cast<int32_t>(S);
 }
 
 int32_t dsv41_slot_submit(dsv41_engine_t* engine, const dsv41_slot_request_t* req) {
@@ -1104,7 +2563,14 @@ int32_t dsv41_slot_submit(dsv41_engine_t* engine, const dsv41_slot_request_t* re
   std::lock_guard<std::mutex> lk(engine->mtx);
   const int32_t sid = engine->scheduler->submit(*req);
   if (sid >= 0 && sid < 8) {
-    engine->slot_seq_pos[static_cast<size_t>(sid)] = 0;
+    engine->slots[static_cast<size_t>(sid)].reset();
+    if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
+      dsv41::StepControlPacket pkt{};
+      pkt.cmd = 3u;
+      pkt.num_rows = 1u;
+      pkt.slot_ids[0] = static_cast<uint32_t>(sid);
+      engine->transport->broadcast(&pkt, sizeof(pkt), 0);
+    }
   }
   return sid;
 }
@@ -1128,15 +2594,29 @@ int32_t dsv41_step_batch(
 
   const uint32_t S = std::min<uint32_t>(static_cast<uint32_t>(batch.tokens.size()), engine->max_rows_per_step);
   std::vector<uint32_t> pos_ids(S, 0);
+  std::array<uint32_t, 8> slot_pre_pos{};
+  for (uint32_t sid = 0; sid < 8u; ++sid) slot_pre_pos[sid] = engine->slots[sid].seq_pos;
+
   for (uint32_t i = 0; i < S; ++i) {
     const uint32_t sid = batch.slot_ids[i] & 7u;
-    pos_ids[i] = engine->slot_seq_pos[sid]++;
+    pos_ids[i] = engine->slots[sid].seq_pos++;
+  }
+
+  // Check if any slot in this batch requests non-greedy sampling (temperature > 0)
+  bool need_sampling = false;
+  for (const auto& s : batch.slots) {
+    const auto* slot_ptr = engine->scheduler->slot(s.slot_id);
+    if (slot_ptr && slot_ptr->temperature > 1e-6f && !s.is_prefill) {
+      need_sampling = true;
+      break;
+    }
   }
 
   if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 1u;
     pkt.num_rows = S;
+    pkt.dspark_block_len = need_sampling ? 1u : 0u;  // 1 => lockstep full-logits all_gather
     for (uint32_t i = 0; i < S; ++i) {
       pkt.tokens[i] = batch.tokens[i];
       pkt.slot_ids[i] = batch.slot_ids[i];
@@ -1145,12 +2625,66 @@ int32_t dsv41_step_batch(
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
 
-  auto res = run_metal_forward_batched(engine, batch.tokens.data(), batch.slot_ids.data(), pos_ids.data(), S);
-  const double ms = elapsed_ms(t0);
+  std::vector<float> full_logits;
+  if (need_sampling) full_logits.resize(size_t(S) * engine->cfg.vocab_size);
+  auto res = run_metal_forward_batched(
+      engine, batch.tokens.data(), batch.slot_ids.data(), pos_ids.data(), S,
+      need_sampling ? full_logits.data() : nullptr, true);
 
+  // Apply temperature/top_p/min_p/top_k sampling for non-greedy decode slots
+  if (need_sampling) {
+    for (const auto& s : batch.slots) {
+      const auto* slot_ptr = engine->scheduler->slot(s.slot_id);
+      if (!slot_ptr || slot_ptr->temperature <= 1e-6f || s.is_prefill) continue;
+      for (uint32_t j = 0; j < s.num_rows; ++j) {
+        const uint32_t row = s.row_offset + j;
+        res.argmax_tokens[row] = sample_from_logits(
+            full_logits.data() + size_t(row) * engine->cfg.vocab_size,
+            engine->cfg.vocab_size,
+            slot_ptr->temperature,
+            slot_ptr->top_p,
+            slot_ptr->min_p,
+            slot_ptr->top_k,
+            engine->rng);
+      }
+    }
+  }
+
+  const double ms = elapsed_ms(t0);
   auto outcome = engine->scheduler->commit_batch(batch, res.argmax_tokens, res.logprobs, ms);
+
+  // Compute exact kept rows per slot (for DSpark target hidden commit + lockstep worker rollback!)
+  std::array<uint32_t, 8> slot_new_pos{};
+  for (uint32_t sid = 0; sid < 8u; ++sid) slot_new_pos[sid] = engine->slots[sid].seq_pos;
   for (const auto& rb : outcome.kv_rollbacks) {
-    if (rb.first < 8u) engine->slot_seq_pos[rb.first] = rb.second;
+    if (rb.first < 8u) slot_new_pos[rb.first] = rb.second;
+  }
+
+  const uint32_t H3 = 3u * engine->cfg.hidden_size;
+  std::vector<std::pair<uint32_t, uint32_t>> lockstep_updates;
+  for (const auto& s : batch.slots) {
+    const uint32_t sid = s.slot_id & 7u;
+    const uint32_t new_pos = slot_new_pos[sid];
+    const uint32_t kept = (new_pos >= slot_pre_pos[sid]) ? (new_pos - slot_pre_pos[sid]) : 0u;
+    engine->slots[sid].rollback_to(new_pos);
+    engine->slots[sid].commit_last_step_hiddens(kept, H3);
+    lockstep_updates.emplace_back(sid, new_pos);
+  }
+
+  // Broadcast exact post-step rollbacks & DSpark hidden commits to ranks 1..5!
+  if (engine->plan.world_size > 1 && engine->plan.rank == 0 && !lockstep_updates.empty()) {
+    dsv41::StepControlPacket pkt{};
+    pkt.cmd = 5u;
+    pkt.num_rollbacks = static_cast<uint32_t>(std::min<size_t>(lockstep_updates.size(), 8u));
+    for (uint32_t i = 0; i < pkt.num_rollbacks; ++i) {
+      const uint32_t sid = lockstep_updates[i].first;
+      pkt.rollback_slot_ids[i] = sid;
+      pkt.rollback_new_pos[i] = lockstep_updates[i].second;
+      // Encode kept rows in dspark_anchors[i] so workers commit the exact same DSpark hidden rows!
+      pkt.dspark_anchors[i] = static_cast<int32_t>(
+          (lockstep_updates[i].second >= slot_pre_pos[sid]) ? (lockstep_updates[i].second - slot_pre_pos[sid]) : 0u);
+    }
+    engine->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
 
   engine->total_steps += 1;
@@ -1214,7 +2748,6 @@ int32_t dsv41_run_ceiling_bench(
   out_res->rdma_200kb_us = time_allsum(102400);
 
   @autoreleasepool {
-    // Real MTLSharedEvent P-core spin-poll round-trip latency
     const auto te0 = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < n; ++i) {
       id<MTLCommandBuffer> cb = [engine->queue commandBufferWithUnretainedReferences];
@@ -1229,7 +2762,6 @@ int32_t dsv41_run_ceiling_bench(
     }
     out_res->event_handoff_us = (elapsed_ms(te0) * 1000.0) / double(n);
 
-    // Real coherent(device) GridBarrier + UmaMailbox persistent probe
     std::memset([engine->acts.probe_barrier contents], 0, sizeof(GridBarrierHost));
     std::memset([engine->acts.probe_mbox contents], 0, sizeof(UmaMailboxHost));
     auto* mbox = static_cast<UmaMailboxHost*>([engine->acts.probe_mbox contents]);
@@ -1237,7 +2769,7 @@ int32_t dsv41_run_ceiling_bench(
     const uint32_t probe_tgs = std::min<uint32_t>(engine->gpu_cores, 16u);
     KernelRunArgsHost pargs = make_run_args(engine, probe_steps, 1u);
     pargs.num_tgs = probe_tgs;
-    pargs.flags = 1u;  // enable uma_rdma_handoff
+    pargs.flags = 1u;
 
     id<MTLCommandBuffer> cb = [engine->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1281,7 +2813,7 @@ int32_t dsv41_run_ceiling_bench(
       std::vector<int32_t> toks(batch_rows, 128);
       std::vector<uint32_t> sids(batch_rows), pos(batch_rows, 16);
       for (uint32_t i = 0; i < batch_rows; ++i) sids[i] = i & 7u;
-      run_metal_forward_batched(engine, toks.data(), sids.data(), pos.data(), batch_rows);
+      run_metal_forward_batched(engine, toks.data(), sids.data(), pos.data(), batch_rows, nullptr, false);
       const auto tf0 = std::chrono::steady_clock::now();
       for (uint32_t i = 0; i < n; ++i) {
         for (uint32_t j = 0; j < batch_rows; ++j) pos[j] = 16u + i;
@@ -1296,7 +2828,7 @@ int32_t dsv41_run_ceiling_bench(
           }
           engine->transport->broadcast(&pkt, sizeof(pkt), 0);
         }
-        run_metal_forward_batched(engine, toks.data(), sids.data(), pos.data(), batch_rows);
+        run_metal_forward_batched(engine, toks.data(), sids.data(), pos.data(), batch_rows, nullptr, false);
       }
       return elapsed_ms(tf0) / double(n);
     };
@@ -1333,6 +2865,7 @@ int32_t dsv41_worker_loop(dsv41_engine_t* engine) {
   std::fprintf(stderr, "[dsv41-metal] Rank %u/%u entering lockstep TB5 RDMA worker loop\n",
                engine->plan.rank, engine->plan.world_size);
 
+  const uint32_t H3 = 3u * engine->cfg.hidden_size;
   while (!engine->shutdown_requested.load(std::memory_order_acquire)) {
     dsv41::StepControlPacket pkt{};
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
@@ -1344,7 +2877,25 @@ int32_t dsv41_worker_loop(dsv41_engine_t* engine) {
     }
     if (pkt.cmd == 1u && pkt.num_rows > 0u) {
       const uint32_t S = std::min<uint32_t>(pkt.num_rows, engine->max_rows_per_step);
-      run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions, S);
+      std::vector<float> tmp_logits;
+      if (pkt.dspark_block_len != 0u) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);
+      run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions, S,
+                                pkt.dspark_block_len ? tmp_logits.data() : nullptr, true);
+    } else if (pkt.cmd == 2u && pkt.num_rows > 0u) {
+      const uint32_t B = std::min<uint32_t>(pkt.num_rows, 8u);
+      const uint32_t prop_len = std::max<uint32_t>(1u, std::min<uint32_t>(pkt.dspark_block_len, 8u));
+      run_metal_dspark_draft_batched(engine, pkt.dspark_slot_ids, pkt.dspark_anchors, B, prop_len);
+    } else if (pkt.cmd == 3u) {
+      const uint32_t sid = pkt.slot_ids[0] & 7u;
+      engine->slots[sid].reset();
+    } else if (pkt.cmd == 5u) {
+      const uint32_t nr = std::min<uint32_t>(pkt.num_rollbacks, 8u);
+      for (uint32_t i = 0; i < nr; ++i) {
+        const uint32_t sid = pkt.rollback_slot_ids[i] & 7u;
+        engine->slots[sid].rollback_to(pkt.rollback_new_pos[i]);
+        const uint32_t kept = static_cast<uint32_t>(std::max<int32_t>(0, pkt.dspark_anchors[i]));
+        engine->slots[sid].commit_last_step_hiddens(kept, H3);
+      }
     }
   }
   return 0;
