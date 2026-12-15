@@ -462,7 +462,12 @@ class DeepseekV41DSparkDrafter(nn.Module):
             self._accept_history.append((accepted, drafted))
 
     def choose_block_size(self, remaining_budget: int) -> int:
-        """Adaptive verify block size (2 .. self.block_size) matching DFlash policy."""
+        """Adaptive verify block size tuned for RDMA-bound multi-Mac clusters.
+
+        On 6-Mac TP, verifying S=5 takes virtually the same wall time as S=3 because
+        80+ RDMA AllSum barriers dominate; keep the full block size unless acceptance
+        genuinely collapses.
+        """
         cap = min(self.block_size, remaining_budget)
         if cap <= 1:
             return cap
@@ -471,14 +476,11 @@ class DeepseekV41DSparkDrafter(nn.Module):
             return cap
         last_a, last_d = recent[-1]
         if last_a == last_d and last_d >= 1:
-            # All drafted tokens accepted — grow quickly back to max block size.
-            return min(cap, last_d + 2)
+            return cap
         avg_accept = sum(a for a, _ in recent) / len(recent)
-        if avg_accept < 0.35 and len(recent) >= 3:
-            return min(cap, 2)
-        if avg_accept < 1.1:
+        if avg_accept < 0.25 and len(recent) >= 4:
             return min(cap, 3)
-        if avg_accept < 2.0:
+        if avg_accept < 0.60 and len(recent) >= 4:
             return min(cap, 4)
         return cap
 
@@ -976,15 +978,33 @@ def dspark_decode_stream(
 
         # 3. Speculative DSpark round loop: single-sync draft + parallel verify + O(1) rollback.
         draft_cache = drafter.reset()
+        max_draft_win = int(drafter.args.sliding_window)
+        pending_hidden: mx.array = hidden
+        if int(pending_hidden.shape[1]) > max_draft_win:
+            pending_hidden = pending_hidden[:, -max_draft_win:, :]
         if caches:
-            base_off = max(0, caches[0].offset - int(hidden.shape[1]))
+            base_off = max(0, caches[0].offset - int(pending_hidden.shape[1]))
             for dc in draft_cache:
                 dc.offset = base_off
+
+        def _append_pending_hidden(new_h: mx.array) -> None:
+            nonlocal pending_hidden
+            if pending_hidden is None or int(pending_hidden.shape[1]) == 0:
+                pending_hidden = new_h
+            else:
+                pending_hidden = mx.concatenate([pending_hidden, new_h], axis=1)
+            cur_len = int(pending_hidden.shape[1])
+            if cur_len > max_draft_win:
+                drop = cur_len - max_draft_win
+                pending_hidden = pending_hidden[:, drop:, :]
+                for dc in draft_cache:
+                    dc.offset += drop
 
         bonus = first_token
         enable_pld = os.environ.get("EXO_DSPARK_PLD", "1") != "0"
         adaptive_ctrl = AdaptiveDsparkController(
-            enabled=os.environ.get("EXO_DSPARK_ADAPTIVE", "1") != "0"
+            enabled=os.environ.get("EXO_DSPARK_ADAPTIVE", "1") != "0",
+            warmup_serial=0,
         )
 
         while emitted < max_tokens:
@@ -1007,12 +1027,13 @@ def dspark_decode_stream(
                 step_in = mx.array([[bonus]], dtype=mx.int32)
                 lp_out: LogprobTuple | None = None
                 if use_fast_logits:
-                    local_1, _ = model.forward_hidden_and_local_logits(
-                        step_in, cache=caches
+                    local_1, step_cap = model.forward_hidden_and_local_logits(
+                        step_in, cache=caches, capture_layer_ids=target_layers
                     )
+                    step_h = mx.concatenate(step_cap, axis=-1)
                     if greedy and not want_logprobs:
                         tok_arr = model.distributed_argmax(local_1)
-                        mx.eval(tok_arr)
+                        mx.eval(tok_arr, step_h)
                         tok = int(tok_arr.reshape(-1)[0].item())
                     else:
                         cand_lps, cand_ids = model.distributed_topk_and_lse(
@@ -1030,7 +1051,7 @@ def dspark_decode_stream(
                             rng_seed=round_seed,
                         )
                         if want_logprobs:
-                            mx.eval(s_id, s_lp, t_ids, t_vals)
+                            mx.eval(s_id, s_lp, t_ids, t_vals, step_h)
                             tok = int(s_id[0].item())
                             lp_out = (
                                 float(s_lp[0].item()),
@@ -1038,10 +1059,14 @@ def dspark_decode_stream(
                                 [float(x) for x in t_vals[0].tolist()],
                             )
                         else:
-                            mx.eval(s_id)
+                            mx.eval(s_id, step_h)
                             tok = int(s_id[0].item())
                 else:
-                    step_logits = model(step_in, cache=caches)
+                    step_logits, step_cap = model.forward_with_hidden(
+                        step_in, cache=caches, capture_layer_ids=target_layers
+                    )
+                    step_h = mx.concatenate(step_cap, axis=-1)
+                    mx.eval(step_logits, step_h)
                     tok, lp_out = _sample_one(
                         step_logits[0, 0, :],
                         history=history,
@@ -1051,6 +1076,7 @@ def dspark_decode_stream(
                         want_logprobs=want_logprobs,
                         top_logprobs_k=top_logprobs_k,
                     )
+                _append_pending_hidden(step_h)
                 history.append(tok)
                 emitted += 1
                 adaptive_ctrl.record_serial_step((time.perf_counter() - round_t0) * 1000.0)
@@ -1067,7 +1093,7 @@ def dspark_decode_stream(
                 draft_tokens = drafter.draft_block(
                     model,
                     bonus,
-                    hidden,
+                    pending_hidden,
                     draft_cache,
                     bs,
                     sampler,
@@ -1225,7 +1251,13 @@ def dspark_decode_stream(
             for c, snap in zip(caches, snaps, strict=True):
                 c.rollback_speculative(snap, n_commit=n_commit, total_len=bs)
 
-            hidden = next_hidden[:, :n_commit, :]
+            committed_h = next_hidden[:, :n_commit, :]
+            if pld_draft:
+                # PLD bypassed drafter.draft_block; preserve unconsumed hidden states so
+                # draft_cache.offset + pending_hidden.shape[1] stays exact on the next DSpark round.
+                _append_pending_hidden(committed_h)
+            else:
+                pending_hidden = committed_h
             bonus = new_tokens[-1]
 
             # Prevent Metal allocator buffer recycling bloat during long reasoning generations.

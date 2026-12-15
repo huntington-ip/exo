@@ -54,12 +54,15 @@ from exo.worker.engines.mlx.kernels.fp8_fast import (
     FastFP8Linear,
     bf16_head_logits,
     clamped_swiglu_fast,
+    fake_quant_fp4_fast,
     fake_quant_fp8_fast,
     hc_collapse_fast,
     hc_collapse_rmsnorm_fast,
     hc_expand_fast,
+    kv_norm_rope_fp8_fast,
     mhc_mixes_sinkhorn_fast,
     moe_weighted_sum_add_shared_fast,
+    rope_tail_fast,
     router_bf16_topk_fast,
 )
 
@@ -200,6 +203,7 @@ class RoPE(nn.Module):
         super().__init__()
         self.dims = dims
         self._periods = rope_periods(dims, base, scaling)
+        self._inv_freq = (1.0 / self._periods).astype(mx.float32)
 
     def __call__(
         self, x: mx.array, offset: int = 0, scale: float = 1.0, inverse: bool = False
@@ -226,6 +230,16 @@ def _apply_rope(
     inverse: bool = False,
 ) -> mx.array:
     """Rotate the trailing rope_dim features by position, in float32 (as the reference)."""
+    fast = rope_tail_fast(
+        x,
+        rope._inv_freq,  # pyright: ignore[reportPrivateUsage]
+        rope_dim=rope_dim,
+        offset=offset,
+        scale=scale,
+        inverse=inverse,
+    )
+    if fast is not None:
+        return fast
     head = x[..., :-rope_dim]
     tail = x[..., -rope_dim:].astype(mx.float32)
     if x.ndim == 4:  # [B, L, H, D]: rotate along L
@@ -282,6 +296,9 @@ def fake_quant_fp4(
 ) -> mx.array:
     """Round to FP4 E2M1 and back: an E4M3 scale per block (the compressed KV) or a power
     of two (the indexer's queries and keys), as the reference's fp4_act_quant."""
+    fast = fake_quant_fp4_fast(x, block_size=block_size, e4m3_scale=e4m3_scale)
+    if fast is not None:
+        return fast
     dtype, shape = x.dtype, x.shape
     blocks = x.astype(mx.float32).reshape(*shape[:-1], -1, block_size)
     amax = mx.max(mx.abs(blocks), axis=-1, keepdims=True)
@@ -1365,7 +1382,8 @@ _SPARSE_MLA_SPLITK_2KV_SRC = """
     uint k_start = p_idx * chunk;
     uint k_end   = min(k_start + chunk, total_k);
 
-    threadgroup float kv_sh[512];
+    // 4-row BF16 tile (4 KB) cuts threadgroup barriers by 4x with bit-exact FP32 softmax.
+    threadgroup bfloat16_t kv_sh[4][512];
 
     float q_reg[16];
     float acc[16];
@@ -1383,39 +1401,48 @@ _SPARSE_MLA_SPLITK_2KV_SRC = """
     size_t w_base = (size_t)s_idx * W_len;
     size_t c_base = (size_t)s_idx * C_len;
 
-    for (uint j = k_start; j < k_end; ++j) {
-        if (j < W_len) {
-            int r = W_idx[w_base + j];
-            if (r < 0 || (uint)r >= W_rows) continue;
-            size_t kv_off = (size_t)r * 512;
-            for (uint d = tid; d < 512; d += total_threads) {
-                kv_sh[d] = (float)Win[kv_off + d];
-            }
-        } else {
-            int r = C_idx[c_base + (j - W_len)];
-            if (r < 0 || (uint)r >= C_rows) continue;
-            size_t kv_off = (size_t)r * 512;
-            for (uint d = tid; d < 512; d += total_threads) {
-                kv_sh[d] = (float)Comp[kv_off + d];
+    for (uint j0 = k_start; j0 < k_end; j0 += 4) {
+        uint cnt = 0;
+        uint j_lim = min(j0 + 4, k_end);
+        for (uint j = j0; j < j_lim; ++j) {
+            if (j < W_len) {
+                int r = W_idx[w_base + j];
+                if (r < 0 || (uint)r >= W_rows) continue;
+                size_t kv_off = (size_t)r * 512;
+                for (uint d = tid; d < 512; d += total_threads) {
+                    kv_sh[cnt][d] = Win[kv_off + d];
+                }
+                cnt++;
+            } else {
+                int r = C_idx[c_base + (j - W_len)];
+                if (r < 0 || (uint)r >= C_rows) continue;
+                size_t kv_off = (size_t)r * 512;
+                for (uint d = tid; d < 512; d += total_threads) {
+                    kv_sh[cnt][d] = Comp[kv_off + d];
+                }
+                cnt++;
             }
         }
+        if (cnt == 0) continue;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (h < H) {
-            float dot = 0.0f;
             uint base = lane * 16;
-            for (int i = 0; i < 16; ++i) {
-                dot += q_reg[i] * kv_sh[base + i];
+            for (uint t = 0; t < cnt; ++t) {
+                float dot = 0.0f;
+                for (int i = 0; i < 16; ++i) {
+                    dot += q_reg[i] * (float)kv_sh[t][base + i];
+                }
+                float score = simd_sum(dot);
+                float m_new = fmax(m_val, score);
+                float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+                float beta = exp(score - m_new);
+                l_val = l_val * alpha + beta;
+                for (int i = 0; i < 16; ++i) {
+                    acc[i] = acc[i] * alpha + beta * (float)kv_sh[t][base + i];
+                }
+                m_val = m_new;
             }
-            float score = simd_sum(dot);
-            float m_new = fmax(m_val, score);
-            float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
-            float beta = exp(score - m_new);
-            l_val = l_val * alpha + beta;
-            for (int i = 0; i < 16; ++i) {
-                acc[i] = acc[i] * alpha + beta * kv_sh[base + i];
-            }
-            m_val = m_new;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1449,7 +1476,7 @@ _SPARSE_MLA_SPLITK_1KV_SRC = """
     uint k_start = p_idx * chunk;
     uint k_end   = min(k_start + chunk, W_len);
 
-    threadgroup float kv_sh[512];
+    threadgroup bfloat16_t kv_sh[4][512];
 
     float q_reg[16];
     float acc[16];
@@ -1466,30 +1493,38 @@ _SPARSE_MLA_SPLITK_1KV_SRC = """
 
     size_t w_base = (size_t)s_idx * W_len;
 
-    for (uint j = k_start; j < k_end; ++j) {
-        int r = W_idx[w_base + j];
-        if (r < 0 || (uint)r >= W_rows) continue;
-        size_t kv_off = (size_t)r * 512;
-        for (uint d = tid; d < 512; d += total_threads) {
-            kv_sh[d] = (float)Win[kv_off + d];
+    for (uint j0 = k_start; j0 < k_end; j0 += 4) {
+        uint cnt = 0;
+        uint j_lim = min(j0 + 4, k_end);
+        for (uint j = j0; j < j_lim; ++j) {
+            int r = W_idx[w_base + j];
+            if (r < 0 || (uint)r >= W_rows) continue;
+            size_t kv_off = (size_t)r * 512;
+            for (uint d = tid; d < 512; d += total_threads) {
+                kv_sh[cnt][d] = Win[kv_off + d];
+            }
+            cnt++;
         }
+        if (cnt == 0) continue;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (h < H) {
-            float dot = 0.0f;
             uint base = lane * 16;
-            for (int i = 0; i < 16; ++i) {
-                dot += q_reg[i] * kv_sh[base + i];
+            for (uint t = 0; t < cnt; ++t) {
+                float dot = 0.0f;
+                for (int i = 0; i < 16; ++i) {
+                    dot += q_reg[i] * (float)kv_sh[t][base + i];
+                }
+                float score = simd_sum(dot);
+                float m_new = fmax(m_val, score);
+                float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
+                float beta = exp(score - m_new);
+                l_val = l_val * alpha + beta;
+                for (int i = 0; i < 16; ++i) {
+                    acc[i] = acc[i] * alpha + beta * (float)kv_sh[t][base + i];
+                }
+                m_val = m_new;
             }
-            float score = simd_sum(dot);
-            float m_new = fmax(m_val, score);
-            float alpha = (m_val == -INFINITY) ? 0.0f : exp(m_val - m_new);
-            float beta = exp(score - m_new);
-            l_val = l_val * alpha + beta;
-            for (int i = 0; i < 16; ++i) {
-                acc[i] = acc[i] * alpha + beta * kv_sh[base + i];
-            }
-            m_val = m_new;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1508,11 +1543,14 @@ _SPARSE_MLA_SPLITK_1KV_SRC = """
 """
 
 _SPARSE_MLA_COMBINE_SRC = """
+    // 256 threads per (s_idx, h): each thread handles pair (2*tid, 2*tid+1) + optional fused inverse RoPE.
     uint s_idx = threadgroup_position_in_grid.x;
     uint h     = threadgroup_position_in_grid.y;
     uint tid   = thread_index_in_threadgroup;
     uint H     = in_m_shape[2];
     uint P     = in_m_shape[1];
+    uint rope_dim  = (uint)rope_meta[0];
+    int  start_pos = rope_meta[1];
 
     float m_max = -INFINITY;
     for (uint p = 0; p < P; ++p) {
@@ -1530,14 +1568,30 @@ _SPARSE_MLA_COMBINE_SRC = """
         l_sum += lp * scale_p;
     }
     float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    for (uint d = tid; d < 512; d += 256) {
-        float v = 0.0f;
-        for (uint p = 0; p < P; ++p) {
-            size_t idx = ((size_t)s_idx * P + p) * H + h;
-            v += in_acc[idx * 512 + d] * w_p[p];
-        }
-        out[((size_t)s_idx * H + h) * 512 + d] = (bfloat16_t)(v * inv_l);
+    uint d0 = tid << 1;
+    uint d1 = d0 + 1;
+    float v0 = 0.0f;
+    float v1 = 0.0f;
+    for (uint p = 0; p < P; ++p) {
+        size_t idx = ((size_t)s_idx * P + p) * H + h;
+        v0 += in_acc[idx * 512 + d0] * w_p[p];
+        v1 += in_acc[idx * 512 + d1] * w_p[p];
     }
+    bfloat16_t b0 = (bfloat16_t)(v0 * inv_l);
+    bfloat16_t b1 = (bfloat16_t)(v1 * inv_l);
+    if (rope_dim > 0 && d0 >= (512u - rope_dim)) {
+        uint rp = (d0 - (512u - rope_dim)) >> 1;
+        float theta = -((float)(start_pos + (int)s_idx)) * inv_freq[rp];
+        float s = sin(theta);
+        float c = cos(theta);
+        float e = (float)b0;
+        float o = (float)b1;
+        b0 = (bfloat16_t)(e * c - o * s);
+        b1 = (bfloat16_t)(e * s + o * c);
+    }
+    size_t out_off = ((size_t)s_idx * H + h) * 512;
+    out[out_off + d0] = b0;
+    out[out_off + d1] = b1;
 """
 
 _SPLITK_2KV_KERNEL: Any = None
@@ -1545,26 +1599,27 @@ _SPLITK_1KV_KERNEL: Any = None
 _SPLITK_COMBINE_KERNEL: Any = None
 _SCALE_ARR_CACHE: dict[float, mx.array] = {}
 _META_ARR_CACHE: dict[int, mx.array] = {}
+_DUMMY_INV_FREQ: mx.array | None = None
 
 
 def _get_sparse_mla_kernels() -> tuple[Any, Any, Any]:
     global _SPLITK_2KV_KERNEL, _SPLITK_1KV_KERNEL, _SPLITK_COMBINE_KERNEL
     if _SPLITK_2KV_KERNEL is None:
         _SPLITK_2KV_KERNEL = mx.fast.metal_kernel(
-            name="dsv41_sparse_mla_splitk_2kv",
+            name="dsv41_sparse_mla_splitk_2kv_4r",
             input_names=["Q", "Win", "W_idx", "Comp", "C_idx", "Sinks", "Scale", "Meta"],
             output_names=["out_acc", "out_m", "out_l"],
             source=_SPARSE_MLA_SPLITK_2KV_SRC,
         )
         _SPLITK_1KV_KERNEL = mx.fast.metal_kernel(
-            name="dsv41_sparse_mla_splitk_1kv",
+            name="dsv41_sparse_mla_splitk_1kv_4r",
             input_names=["Q", "Win", "W_idx", "Sinks", "Scale", "Meta"],
             output_names=["out_acc", "out_m", "out_l"],
             source=_SPARSE_MLA_SPLITK_1KV_SRC,
         )
         _SPLITK_COMBINE_KERNEL = mx.fast.metal_kernel(
-            name="dsv41_sparse_mla_combine",
-            input_names=["in_acc", "in_m", "in_l"],
+            name="dsv41_sparse_mla_combine_invrope",
+            input_names=["in_acc", "in_m", "in_l", "inv_freq", "rope_meta"],
             output_names=["out"],
             source=_SPARSE_MLA_COMBINE_SRC,
         )
@@ -1577,8 +1632,13 @@ def _fast_sparse_mla(
     indices: list[mx.array],
     sinks: mx.array,
     scale: float,
+    *,
+    inv_freq: mx.array | None = None,
+    rope_dim: int = 0,
+    start_pos: int = 0,
 ) -> mx.array | None:
-    """Fused Split-K Metal Sparse MLA (K=V, D=512, BF16 direct read + FP32 softmax)."""
+    """Fused 4-row BF16-tiled Split-K Metal Sparse MLA + optional fused inverse RoPE."""
+    global _DUMMY_INV_FREQ
     batch, length, heads, dim = q.shape
     if (
         batch != 1
@@ -1653,8 +1713,16 @@ def _fast_sparse_mla(
             ],
             output_dtypes=[mx.float32, mx.float32, mx.float32],
         )
+    if inv_freq is None or rope_dim <= 0:
+        if _DUMMY_INV_FREQ is None:
+            _DUMMY_INV_FREQ = mx.zeros((32,), dtype=mx.float32)
+        freq_in = _DUMMY_INV_FREQ
+        r_meta = mx.array([0, 0], dtype=mx.int32)
+    else:
+        freq_in = inv_freq
+        r_meta = mx.array([int(rope_dim), int(start_pos)], dtype=mx.int32)
     out = combine(
-        inputs=[oa, om, ol],
+        inputs=[oa, om, ol, freq_in, r_meta],
         grid=(length * 256, heads, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(length, heads, 512)],
@@ -1670,10 +1738,22 @@ def _sparse_attention(
     *,
     sinks: mx.array,
     scale: float,
+    rope: RoPE | None = None,
+    rope_dim: int = 0,
+    start_pos: int = 0,
 ) -> mx.array:
     """Attend each query to the rows its indices pick from each KV array (K = V); -1 picks
-    nothing. q is [B, S, H, D], each KV array [B, K, D] and its indices [B, S, k]."""
-    fast = _fast_sparse_mla(q, kvs, indices, sinks, scale)
+    nothing. If `rope` is supplied, fuses inverse RoPE into the combine kernel."""
+    fast = _fast_sparse_mla(
+        q,
+        kvs,
+        indices,
+        sinks,
+        scale,
+        inv_freq=rope._inv_freq if rope is not None else None,  # pyright: ignore[reportPrivateUsage]
+        rope_dim=rope_dim if rope is not None else 0,
+        start_pos=start_pos,
+    )
     if fast is not None:
         return fast
     batch, length, heads, dim = q.shape
@@ -1693,7 +1773,10 @@ def _sparse_attention(
         mask=mask.reshape(batch * length, 1, 1, -1),
         sinks=sinks.astype(mx.float32),
     )
-    return out.reshape(batch, length, heads, dim).astype(q.dtype)
+    out = out.reshape(batch, length, heads, dim).astype(q.dtype)
+    if rope is not None and rope_dim > 0:
+        out = _apply_rope(out, rope, rope_dim=rope_dim, offset=start_pos, inverse=True)
+    return out
 
 
 @mx.compile
@@ -1905,9 +1988,19 @@ class Attention(nn.Module):
         )
         q = _apply_rope(q, self.rope, rope_dim=self.rope_dim, offset=start_pos)
 
-        kv = self.kv_norm(self.kv_proj(x))
-        kv = _apply_rope(kv, self.rope, rope_dim=self.rope_dim, offset=start_pos)
-        kv = fake_quant_fp8(kv, 32)
+        kv_raw = self.kv_proj(x)
+        kv = kv_norm_rope_fp8_fast(
+            kv_raw,
+            self.kv_norm.weight,
+            self.rope._inv_freq,  # pyright: ignore[reportPrivateUsage]
+            eps=self.kv_norm.eps,
+            rope_dim=self.rope_dim,
+            offset=start_pos,
+        )
+        if kv is None:
+            kv = self.kv_norm(kv_raw)
+            kv = _apply_rope(kv, self.rope, rope_dim=self.rope_dim, offset=start_pos)
+            kv = fake_quant_fp8(kv, 32)
         kvs = [cache.update_window(kv)]
         indices = [window_idx]
         if self.ratio:
@@ -1936,10 +2029,14 @@ class Attention(nn.Module):
                 indices.append(topk_idx)
 
         output = _sparse_attention(
-            q, kvs, indices, sinks=self.sinks, scale=1.0 / math.sqrt(self.head_dim)
-        )
-        output = _apply_rope(
-            output, self.rope, rope_dim=self.rope_dim, offset=start_pos, inverse=True
+            q,
+            kvs,
+            indices,
+            sinks=self.sinks,
+            scale=1.0 / math.sqrt(self.head_dim),
+            rope=self.rope,
+            rope_dim=self.rope_dim,
+            start_pos=start_pos,
         )
         if self._local_o_a_spans is not None and self.local_o_a_projs is not None:
             group_latents = [
@@ -3255,9 +3352,9 @@ class Model(nn.Module):
         for layer in self.layers:
             if layer.engram is not None:
                 layer.engram.close()
-        drafter = getattr(self, "_dspark_drafter", None)
+        drafter = getattr(self, "dspark_drafter", None)
         if drafter is not None:
-            self._dspark_drafter = None
+            self.dspark_drafter = None
         self.lm_head_shard = None
         self._lm_head_group = None
         self._lm_head_valid_mask = None

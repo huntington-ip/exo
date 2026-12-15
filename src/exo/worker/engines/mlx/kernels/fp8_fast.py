@@ -1127,3 +1127,338 @@ def moe_weighted_sum_add_shared_fast(
         output_dtypes=[routed.dtype],
     )[0]
     return out
+
+
+# ============================================================================
+# Mission 1B Verified Bit-Exact Fused Metal Kernels (M3 Ultra)
+# ============================================================================
+
+_ROPE_TAIL_BODY = r"""
+    uint32_t row = threadgroup_position_in_grid.x;
+    uint32_t tid = thread_position_in_threadgroup.x;
+    uint32_t total_rows = params[0];
+    uint32_t L = params[1];
+    uint32_t H = params[2];
+    uint32_t D = params[3];
+    uint32_t rope_dim = params[4];
+    int32_t offset = (int32_t)params[5];
+    uint32_t inv_flag = params[6];
+    if (row >= total_rows) return;
+
+    uint32_t l_idx = (row / H) % L;
+    float pos = (float)(offset + (int32_t)l_idx) * scale_buf[0];
+    float dir = (inv_flag != 0u) ? -1.0f : 1.0f;
+    uint32_t head_dim = D - rope_dim;
+    size_t base = (size_t)row * D;
+
+    for (uint32_t d = tid; d < head_dim; d += 128u) {
+        out[base + d] = x[base + d];
+    }
+    uint32_t half_r = rope_dim >> 1u;
+    for (uint32_t p = tid; p < half_r; p += 128u) {
+        uint32_t d0 = head_dim + (p << 1u);
+        float e = (float)x[base + d0];
+        float o = (float)x[base + d0 + 1u];
+        float theta = dir * pos * inv_freq[p];
+        float s = sin(theta);
+        float c = cos(theta);
+        out[base + d0]      = (T)(e * c - o * s);
+        out[base + d0 + 1u] = (T)(e * s + o * c);
+    }
+"""
+
+_KV_NORM_ROPE_FP8_BODY = r"""
+    // 1 threadgroup (512 threads = 16 simdgroups of 32) per token row (D == 512).
+    // Exact sequence: RMSNorm -> BF16 cast -> trailing RoPE -> BF16 cast -> FP8 E4M3 block-32 fake quant.
+    uint32_t row = threadgroup_position_in_grid.x;
+    uint32_t tid = thread_position_in_threadgroup.x;
+    uint32_t lane = thread_index_in_simdgroup;
+    uint32_t sg = simdgroup_index_in_threadgroup;
+    uint32_t total_rows = params[0];
+    uint32_t L = params[1];
+    uint32_t rope_dim = params[2];
+    int32_t offset = (int32_t)params[3];
+    if (row >= total_rows) return;
+
+    size_t base = (size_t)row * 512u;
+    float v = (float)x[base + tid];
+    float sg_sq = simd_sum(v * v);
+
+    threadgroup float tg_sq[16];
+    if (lane == 0u) tg_sq[sg] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float t = (lane < 16u) ? tg_sq[lane] : 0.0f;
+        t = simd_sum(t);
+        if (lane == 0u) tg_sq[0] = rsqrt(t * (1.0f / 512.0f) + fparams[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = tg_sq[0];
+
+    // Exact intermediate T cast matching self.kv_norm(x)
+    float nv = (float)((T)(v * inv_rms * (float)weight[tid]));
+
+    // Trailing RoPE via 1-cycle simd_shuffle_xor(1) — zero shared memory!
+    uint32_t head_dim = 512u - rope_dim;
+    if (tid >= head_dim) {
+        uint32_t l_idx = row % L;
+        uint32_t pair_idx = (tid - head_dim) >> 1u;
+        float theta = ((float)(offset + (int32_t)l_idx) * fparams[1]) * inv_freq[pair_idx];
+        float s = sin(theta);
+        float c = cos(theta);
+        float other = simd_shuffle_xor(nv, 1u);
+        float rot = ((tid & 1u) != 0u) ? (other * s + nv * c) : (nv * c - other * s);
+        nv = (float)((T)rot);
+    }
+
+    // Exact FP8 E4M3 block-32 fake quant (1 simdgroup == 32 elements)
+    float amax = max(simd_max(fabs(nv)), 1e-4f);
+    float s_raw = amax * (1.0f / 448.0f);
+    uint32_t bits = as_type<uint32_t>(s_raw);
+    uint32_t ceil_bits = (bits + 0x007FFFFFu) & 0xFF800000u;
+    float scale = as_type<float>(ceil_bits);
+    float q = clamp(nv * (1.0f / scale), -448.0f, 448.0f);
+    float aq = fabs(q);
+    float rq;
+    if (aq == 0.0f) {
+        rq = 0.0f;
+    } else if (aq < ldexp(1.0f, -6)) {
+        rq = rint(aq * 512.0f) / 512.0f;
+    } else {
+        int e;
+        float m = frexp(aq, e);
+        float qm = rint(m * 16.0f) / 16.0f;
+        rq = ldexp(qm, e);
+    }
+    rq = (q < 0.0f) ? -rq : rq;
+    out[base + tid] = (T)(rq * scale);
+"""
+
+_FAKE_QUANT_FP4_B32_POW2_BODY = r"""
+    uint32_t total_blocks = shape[0];
+    uint32_t blk = threadgroup_position_in_grid.x * 4u + (thread_position_in_threadgroup.x >> 5);
+    uint32_t lane = thread_position_in_threadgroup.x & 31u;
+    if (blk >= total_blocks) return;
+
+    size_t idx = (size_t)blk * 32u + lane;
+    float v = (float)x[idx];
+    float amax = max(simd_max(fabs(v)), 6.0f * ldexp(1.0f, -126));
+    float s = amax * (1.0f / 6.0f);
+    uint32_t bits = as_type<uint32_t>(s);
+    uint32_t ceil_bits = (bits + 0x007FFFFFu) & 0xFF800000u;
+    float scale = as_type<float>(ceil_bits);
+
+    float q = clamp(v / scale, -6.0f, 6.0f);
+    float mag = fabs(q);
+    uint32_t code = (uint32_t)(mag > 0.25f) + (uint32_t)(mag > 1.25f)
+                  + (uint32_t)(mag > 2.5f)  + (uint32_t)(mag > 5.0f)
+                  + (uint32_t)(mag >= 0.75f) + (uint32_t)(mag >= 1.75f)
+                  + (uint32_t)(mag >= 3.5f);
+    float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float val = (q < 0.0f) ? -lut[code] : lut[code];
+    out[idx] = (T)(val * scale);
+"""
+
+_FAKE_QUANT_FP4_B16_E4M3_BODY = r"""
+    uint32_t total_blocks = shape[0];
+    uint32_t sg_global = threadgroup_position_in_grid.x * 4u + (thread_position_in_threadgroup.x >> 5);
+    uint32_t lane = thread_position_in_threadgroup.x & 31u;
+    uint32_t half_id = lane >> 4u;
+    uint32_t blk = sg_global * 2u + half_id;
+    if (blk >= total_blocks) return;
+
+    size_t idx = (size_t)blk * 16u + (lane & 15u);
+    float v = (float)x[idx];
+    float am = fabs(v);
+    am = max(am, simd_shuffle_xor(am, 8u));
+    am = max(am, simd_shuffle_xor(am, 4u));
+    am = max(am, simd_shuffle_xor(am, 2u));
+    am = max(am, simd_shuffle_xor(am, 1u));
+    float amax = max(am, 6.0f * ldexp(1.0f, -9));
+    float s_in = clamp(amax / 6.0f, -448.0f, 448.0f);
+    float scale;
+    if (s_in == 0.0f) {
+        scale = 0.0f;
+    } else if (s_in < ldexp(1.0f, -6)) {
+        scale = rint(s_in * 512.0f) / 512.0f;
+    } else {
+        int e;
+        float m = frexp(s_in, e);
+        float qm = rint(m * 16.0f) / 16.0f;
+        scale = ldexp(qm, e);
+    }
+
+    float q = clamp(v / scale, -6.0f, 6.0f);
+    float mag = fabs(q);
+    uint32_t code = (uint32_t)(mag > 0.25f) + (uint32_t)(mag > 1.25f)
+                  + (uint32_t)(mag > 2.5f)  + (uint32_t)(mag > 5.0f)
+                  + (uint32_t)(mag >= 0.75f) + (uint32_t)(mag >= 1.75f)
+                  + (uint32_t)(mag >= 3.5f);
+    float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float val = (q < 0.0f) ? -lut[code] : lut[code];
+    out[idx] = (T)(val * scale);
+"""
+
+
+@lru_cache(maxsize=1)
+def _rope_tail_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_rope_tail_fast",
+        input_names=["x", "inv_freq", "scale_buf", "params"],
+        output_names=["out"],
+        source=_ROPE_TAIL_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _kv_norm_rope_fp8_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_kv_norm_rope_fp8_fast",
+        input_names=["x", "weight", "inv_freq", "fparams", "params"],
+        output_names=["out"],
+        source=_KV_NORM_ROPE_FP8_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _fake_quant_fp4_b32_pow2_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_fake_quant_fp4_b32_pow2",
+        input_names=["x", "shape"],
+        output_names=["out"],
+        source=_FAKE_QUANT_FP4_B32_POW2_BODY,
+    )
+
+
+@lru_cache(maxsize=1)
+def _fake_quant_fp4_b16_e4m3_kernel():
+    return mx.fast.metal_kernel(
+        name="exo_fake_quant_fp4_b16_e4m3",
+        input_names=["x", "shape"],
+        output_names=["out"],
+        source=_FAKE_QUANT_FP4_B16_E4M3_BODY,
+    )
+
+
+def rope_tail_fast(
+    x: mx.array,
+    inv_freq: mx.array,
+    *,
+    rope_dim: int,
+    offset: int = 0,
+    scale: float = 1.0,
+    inverse: bool = False,
+) -> mx.array | None:
+    """Single-launch in-place-layout trailing RoPE for 3D [B,L,D] or 4D [B,L,H,D] tensors."""
+    if (
+        not _gpu_kernels_enabled()
+        or x.size == 0
+        or x.ndim not in (3, 4)
+        or (rope_dim & 1) != 0
+        or rope_dim > int(x.shape[-1])
+        or x.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        return None
+    if x.ndim == 4:
+        b, l_dim, h_dim, d_dim = (int(v) for v in x.shape)
+    else:
+        b, l_dim, d_dim = (int(v) for v in x.shape)
+        h_dim = 1
+    total_rows = b * l_dim * h_dim
+    params = mx.array(
+        [total_rows, l_dim, h_dim, d_dim, int(rope_dim), int(offset) & 0xFFFFFFFF, 1 if inverse else 0],
+        dtype=mx.uint32,
+    )
+    scale_buf = _f32_buf(float(scale))
+    out = _rope_tail_kernel()(
+        inputs=[x.reshape(-1), inv_freq, scale_buf, params],
+        template=[("T", x.dtype)],
+        grid=(total_rows * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[x.dtype],
+    )[0]
+    return out
+
+
+def kv_norm_rope_fp8_fast(
+    x: mx.array,
+    weight: mx.array,
+    inv_freq: mx.array,
+    *,
+    eps: float,
+    rope_dim: int,
+    offset: int = 0,
+    scale: float = 1.0,
+) -> mx.array | None:
+    """Single-launch fused RMSNorm + trailing RoPE + FP8 E4M3 block-32 fake quant for D=512 KV."""
+    if (
+        not _gpu_kernels_enabled()
+        or x.size == 0
+        or x.ndim != 3
+        or int(x.shape[-1]) != 512
+        or (rope_dim & 31) != 0
+        or rope_dim > 512
+        or x.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or weight.dtype != x.dtype
+    ):
+        return None
+    b, l_dim, _ = (int(v) for v in x.shape)
+    total_rows = b * l_dim
+    params = mx.array(
+        [total_rows, l_dim, int(rope_dim), int(offset) & 0xFFFFFFFF],
+        dtype=mx.uint32,
+    )
+    fparams = _f32_buf(float(eps), float(scale))
+    out = _kv_norm_rope_fp8_kernel()(
+        inputs=[x.reshape(-1), weight.reshape(-1), inv_freq, fparams, params],
+        template=[("T", x.dtype)],
+        grid=(total_rows * 512, 1, 1),
+        threadgroup=(512, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[x.dtype],
+    )[0]
+    return out
+
+
+def fake_quant_fp4_fast(
+    x: mx.array,
+    *,
+    block_size: int,
+    e4m3_scale: bool = False,
+) -> mx.array | None:
+    """Single-launch bit-exact Metal FP4 E2M1 fake quant (block=32 pow2 or block=16 e4m3)."""
+    if (
+        not _gpu_kernels_enabled()
+        or x.size == 0
+        or x.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        return None
+    if block_size == 32 and not e4m3_scale and (int(x.shape[-1]) & 31) == 0:
+        total_blocks = int(x.size // 32)
+        num_tg = (total_blocks + 3) >> 2
+        shape_arr = _u32_buf(total_blocks)
+        out = _fake_quant_fp4_b32_pow2_kernel()(
+            inputs=[x.reshape(-1), shape_arr],
+            template=[("T", x.dtype)],
+            grid=(num_tg * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(int(x.size),)],
+            output_dtypes=[x.dtype],
+        )[0]
+        return out.reshape(x.shape)
+    if block_size == 16 and e4m3_scale and (int(x.shape[-1]) & 15) == 0:
+        total_blocks = int(x.size // 16)
+        num_tg = (total_blocks + 7) >> 3
+        shape_arr = _u32_buf(total_blocks)
+        out = _fake_quant_fp4_b16_e4m3_kernel()(
+            inputs=[x.reshape(-1), shape_arr],
+            template=[("T", x.dtype)],
+            grid=(num_tg * 128, 1, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(int(x.size),)],
+            output_dtypes=[x.dtype],
+        )[0]
+        return out.reshape(x.shape)
+    return None
+

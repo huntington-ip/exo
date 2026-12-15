@@ -30,12 +30,14 @@ def prompt_lookup_draft(
     max_draft: int = 6,
     min_ngram: int = 3,
     max_ngram: int = 6,
+    max_window: int = 2048,
 ) -> tuple[list[int], int]:
     """Match the longest recent suffix in `history` and return (draft_tokens, matched_ngram).
 
-    Runs in O(n) microseconds on CPU with zero GPU or RDMA cost; dramatically speeds up
-    code edits, refactoring, JSON tool calls, and repeated identifiers.
+    Scans at most the trailing `max_window` tokens so long generations stay O(1) microseconds.
     """
+    if len(history) > max_window:
+        history = history[-max_window:]
     n = len(history)
     if n < min_ngram + 1 or max_draft <= 0:
         return [], 0
@@ -58,19 +60,20 @@ def prompt_lookup_draft(
 class AdaptiveDsparkController:
     """Self-tuning speculative backoff controller.
 
-    Measures real serial step EMA vs speculative round latency so low-acceptance creative
-    prose automatically pauses drafting (16 -> 32 -> 64 -> 128 serial tokens) while
-    high-acceptance code/JSON stays locked at maximum block size.
+    Starts directly in DSpark mode (warmup_serial=0) with no hardcoded baseline latency,
+    and only pauses drafting briefly when a 6-round window genuinely loses wall-clock TPS
+    compared to measured serial decode.
     """
 
-    def __init__(self, enabled: bool = True, warmup_serial: int = 2) -> None:
+    def __init__(self, enabled: bool = True, warmup_serial: int = 0) -> None:
         self.enabled = enabled
         self.warmup_serial_left = warmup_serial
         self.cooldown_remaining = 0
-        self.backoff_len = 16
-        self.serial_ema_ms = 5.0
-        self.cumulative_loss_ms = 0.0
+        self.backoff_len = 8
+        self.serial_ema_ms = 0.0
         self.window_rounds = 0
+        self.window_emitted = 0
+        self.window_ms = 0.0
         self.total_drafted = 0
         self.total_accepted = 0
 
@@ -83,7 +86,10 @@ class AdaptiveDsparkController:
 
     def record_serial_step(self, step_ms: float) -> None:
         if step_ms > 0.0:
-            self.serial_ema_ms = 0.8 * self.serial_ema_ms + 0.2 * step_ms
+            if self.serial_ema_ms <= 0.0:
+                self.serial_ema_ms = step_ms
+            else:
+                self.serial_ema_ms = 0.7 * self.serial_ema_ms + 0.3 * step_ms
         if self.warmup_serial_left > 0:
             self.warmup_serial_left -= 1
         elif self.cooldown_remaining > 0:
@@ -94,19 +100,25 @@ class AdaptiveDsparkController:
         self.total_accepted += accepted
         if not self.enabled:
             return
-        serial_equiv_ms = float(accepted + 1) * self.serial_ema_ms
-        delta_ms = round_ms - serial_equiv_ms
-        self.cumulative_loss_ms = max(0.0, self.cumulative_loss_ms + delta_ms)
         self.window_rounds += 1
-        if self.window_rounds >= 3:
-            if self.cumulative_loss_ms > 0.5 * self.serial_ema_ms:
-                self.cooldown_remaining = self.backoff_len
-                self.backoff_len = min(128, self.backoff_len * 2)
-                self.cumulative_loss_ms = 0.0
-            elif delta_ms < 0.0:
-                self.backoff_len = 16
-                self.cumulative_loss_ms = 0.0
+        self.window_emitted += accepted + 1
+        self.window_ms += round_ms
+        if self.window_rounds >= 6:
+            avg_emitted = self.window_emitted / self.window_rounds
+            if self.serial_ema_ms <= 0.0:
+                # Calibrate true serial latency only if acceptance collapses below 0.25/round.
+                if avg_emitted < 1.25:
+                    self.cooldown_remaining = 1
+            else:
+                serial_equiv_ms = float(self.window_emitted) * self.serial_ema_ms
+                if self.window_ms > 1.05 * serial_equiv_ms:
+                    self.cooldown_remaining = self.backoff_len
+                    self.backoff_len = min(32, self.backoff_len * 2)
+                elif self.window_ms < 0.95 * serial_equiv_ms:
+                    self.backoff_len = 8
             self.window_rounds = 0
+            self.window_emitted = 0
+            self.window_ms = 0.0
 
     @property
     def acceptance_rate(self) -> float:
