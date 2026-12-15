@@ -397,41 +397,53 @@ _ROUTER_BF16_SCORE_BODY = r"""
     uint32_t H = params[2];
     uint32_t mode = params[3];
 
-    uint32_t global_row = tg_id * 8u + simd_id;
-    uint32_t total_rows = S * E;
-    if (global_row >= total_rows) return;
+    uint32_t e = tg_id * 8u + simd_id;
+    if (e >= E) return;
 
-    uint32_t s = global_row / E;
-    uint32_t e = global_row % E;
-    size_t x_off = (size_t)s * H;
     size_t w_off = (size_t)e * H;
     float inv_temp = fparams[0];
+    float b_val = bias[e];
 
-    float acc = 0.0f;
+    float acc[8];
+    for (uint32_t s = 0u; s < 8u; ++s) acc[s] = 0.0f;
+
     uint32_t h4 = H >> 2u;
     for (uint32_t i = simd_lane; i < h4; i += 32u) {
         uint32_t k = i << 2u;
-        acc += (float)x[x_off + k]      * (float)w[w_off + k]
-             + (float)x[x_off + k + 1u] * (float)w[w_off + k + 1u]
-             + (float)x[x_off + k + 2u] * (float)w[w_off + k + 2u]
-             + (float)x[x_off + k + 3u] * (float)w[w_off + k + 3u];
+        float w0 = (float)w[w_off + k];
+        float w1 = (float)w[w_off + k + 1u];
+        float w2 = (float)w[w_off + k + 2u];
+        float w3 = (float)w[w_off + k + 3u];
+        for (uint32_t s = 0u; s < S; ++s) {
+            size_t x_off = (size_t)s * H + k;
+            acc[s] += (float)x[x_off]      * w0
+                    + (float)x[x_off + 1u] * w1
+                    + (float)x[x_off + 2u] * w2
+                    + (float)x[x_off + 3u] * w3;
+        }
     }
     for (uint32_t k = (h4 << 2u) + simd_lane; k < H; k += 32u) {
-        acc += (float)x[x_off + k] * (float)w[w_off + k];
-    }
-    acc = simd_sum(acc);
-
-    if (simd_lane == 0u) {
-        float logit = acc * inv_temp;
-        float sc;
-        if (mode == 1u) {
-            sc = 1.0f / (1.0f + exp(-logit));
-        } else {
-            float sp = (logit > 20.0f) ? logit : ((logit < -20.0f) ? exp(logit) : log(1.0f + exp(logit)));
-            sc = sqrt(sp);
+        float wv = (float)w[w_off + k];
+        for (uint32_t s = 0u; s < S; ++s) {
+            acc[s] += (float)x[(size_t)s * H + k] * wv;
         }
-        scores_out[global_row] = sc;
-        biased_out[global_row] = sc + bias[e];
+    }
+
+    for (uint32_t s = 0u; s < S; ++s) {
+        float sum = simd_sum(acc[s]);
+        if (simd_lane == 0u) {
+            float logit = sum * inv_temp;
+            float sc;
+            if (mode == 1u) {
+                sc = 1.0f / (1.0f + exp(-logit));
+            } else {
+                float sp = (logit > 20.0f) ? logit : ((logit < -20.0f) ? exp(logit) : log(1.0f + exp(logit)));
+                sc = sqrt(sp);
+            }
+            size_t out_idx = (size_t)s * E + e;
+            scores_out[out_idx] = sc;
+            biased_out[out_idx] = sc + b_val;
+        }
     }
 """
 
@@ -627,6 +639,16 @@ def _moe_weighted_sum_shared_kernel():
     )
 
 
+@lru_cache(maxsize=256)
+def _u32_buf(*vals: int) -> mx.array:
+    return mx.array(vals, dtype=mx.uint32)
+
+
+@lru_cache(maxsize=64)
+def _f32_buf(*vals: float) -> mx.array:
+    return mx.array(vals, dtype=mx.float32)
+
+
 def _gpu_kernels_enabled() -> bool:
     if os.environ.get("EXO_FAST_KERNELS", "1") == "0":
         return False
@@ -772,7 +794,7 @@ class FastFP8Linear(nn.Module):
         x_2d = x.reshape(tokens, k_dim)
         num_tg = (n_rows + 3) >> 2
         if tokens == 1:
-            shape_arr = mx.array([n_rows, k_dim, self._row_shift], dtype=mx.uint32)
+            shape_arr = _u32_buf(n_rows, k_dim, self._row_shift)
             out = _fp8_s1_kernel()(
                 inputs=[x_2d.reshape(k_dim), self.weight, self.scales, shape_arr],
                 template=[("T", x.dtype)],
@@ -782,9 +804,7 @@ class FastFP8Linear(nn.Module):
                 output_dtypes=[x.dtype],
             )[0]
         else:
-            shape_arr = mx.array(
-                [n_rows, k_dim, tokens, self._row_shift], dtype=mx.uint32
-            )
+            shape_arr = _u32_buf(n_rows, k_dim, tokens, self._row_shift)
             out = _fp8_sn_kernel()(
                 inputs=[x_2d, self.weight, self.scales, shape_arr],
                 template=[("T", x.dtype)],
@@ -815,7 +835,7 @@ def bf16_head_logits(x: mx.array, w_bf16: mx.array) -> mx.array:
         and x.dtype in (mx.bfloat16, mx.float16, mx.float32)
     ):
         num_tg = (v_rows + 3) >> 2
-        shape_arr = mx.array([v_rows, k_dim], dtype=mx.uint32)
+        shape_arr = _u32_buf(v_rows, k_dim)
         out = _bf16_head_s1_kernel()(
             inputs=[x.reshape(k_dim), w_bf16, shape_arr],
             template=[("T", x.dtype)],
@@ -841,7 +861,7 @@ def fake_quant_fp8_fast(x: mx.array, block_size: int = 32) -> mx.array | None:
         return None
     total_blocks = int(x.size // 32)
     num_tg = (total_blocks + 3) >> 2
-    shape_arr = mx.array([total_blocks], dtype=mx.uint32)
+    shape_arr = _u32_buf(total_blocks)
     out = _fake_quant_fp8_kernel()(
         inputs=[x.reshape(-1), shape_arr],
         template=[("T", x.dtype)],
@@ -863,8 +883,8 @@ def clamped_swiglu_fast(up: mx.array, gate: mx.array, limit: float) -> mx.array 
     ):
         return None
     n = int(up.size)
-    shape_arr = mx.array([n], dtype=mx.uint32)
-    limit_arr = mx.array([float(limit)], dtype=mx.float32)
+    shape_arr = _u32_buf(n)
+    limit_arr = _f32_buf(float(limit))
     out = _clamped_swiglu_kernel()(
         inputs=[up.reshape(-1), gate.reshape(-1), limit_arr, shape_arr],
         template=[("T", up.dtype)],
@@ -887,7 +907,7 @@ def hc_collapse_fast(streams: mx.array, mix: mx.array) -> mx.array | None:
     b, l, m, h = streams.shape
     tokens = b * l
     total = tokens * h
-    shape_arr = mx.array([tokens, h, m], dtype=mx.uint32)
+    shape_arr = _u32_buf(tokens, h, m)
     out = _hc_collapse_kernel()(
         inputs=[
             streams.reshape(-1),
@@ -920,7 +940,7 @@ def hc_expand_fast(
     b, l, m, h = streams.shape
     tokens = b * l
     total = tokens * m * h
-    shape_arr = mx.array([tokens, h, m], dtype=mx.uint32)
+    shape_arr = _u32_buf(tokens, h, m)
     out = _hc_expand_kernel()(
         inputs=[
             streams.reshape(-1),
@@ -955,8 +975,8 @@ def mhc_mixes_sinkhorn_fast(
         return None
     lead = mix.shape[:-1]
     tokens = int(mix.size // 24)
-    params = mx.array([tokens, int(iters)], dtype=mx.uint32)
-    eps_buf = mx.array([float(hc_eps)], dtype=mx.float32)
+    params = _u32_buf(tokens, int(iters))
+    eps_buf = _f32_buf(float(hc_eps))
     pre, post, comb = _mhc_mixes_sinkhorn_kernel()(
         inputs=[
             mix.astype(mx.float32).reshape(-1),
@@ -989,8 +1009,8 @@ def hc_collapse_rmsnorm_fast(
         return None
     b, l, m, h = streams.shape
     tokens = b * l
-    shape_arr = mx.array([tokens, h, m], dtype=mx.uint32)
-    eps_buf = mx.array([float(eps)], dtype=mx.float32)
+    shape_arr = _u32_buf(tokens, h, m)
+    eps_buf = _f32_buf(float(eps))
     out = _hc_collapse_rmsnorm_kernel()(
         inputs=[
             streams.reshape(-1),
@@ -1021,8 +1041,9 @@ def router_bf16_topk_fast(
 ) -> tuple[mx.array, mx.array] | None:
     """Fused BF16-native MoE router GEMV + sqrtsoftplus/sigmoid + bias + Top-K + norm.
 
-    Reads weight directly in BF16 (eliminating the 314 MB/token FP32 weight cast across
-    40 layers on DeepSeek-V4.1) and fuses scoring + exact Top-K into 2 Metal dispatches.
+    Reads weight directly in BF16 ONCE across all S<=8 tokens (eliminating both the
+    314 MB/token FP32 weight cast and S-fold redundant weight reads during DSpark
+    verify), and fuses scoring + exact Top-K into 2 Metal dispatches.
     """
     if (
         not _gpu_kernels_enabled()
@@ -1037,15 +1058,14 @@ def router_bf16_topk_fast(
         return None
     s_dim, h_dim = int(x.shape[0]), int(x.shape[1])
     e_dim = int(weight.shape[0])
-    # For large prefill batches (S > 32), MLX's tiled GEMM is faster for the matmul;
-    # for decode / speculative verify (S <= 32), direct BF16 SIMD GEMV + Top-K wins big.
-    if s_dim > 32:
+    # Register-tiled weight reuse handles S <= 8 (decode + DSpark speculative verify);
+    # for larger prefill batches (S > 8), MLX's tiled BF16 GEMM wins.
+    if s_dim > 8:
         return None
     mode = 1 if score_func == "sigmoid" else 0
-    total_rows = s_dim * e_dim
-    num_tgs = (total_rows + 7) // 8
-    score_params = mx.array([s_dim, e_dim, h_dim, mode], dtype=mx.uint32)
-    score_fparams = mx.array([1.0 / float(gate_temp)], dtype=mx.float32)
+    num_tgs = (e_dim + 7) // 8
+    score_params = _u32_buf(s_dim, e_dim, h_dim, mode)
+    score_fparams = _f32_buf(1.0 / float(gate_temp))
     scores, biased = _router_bf16_score_kernel()(
         inputs=[
             x.reshape(-1),
@@ -1059,10 +1079,8 @@ def router_bf16_topk_fast(
         output_shapes=[(s_dim, e_dim), (s_dim, e_dim)],
         output_dtypes=[mx.float32, mx.float32],
     )
-    topk_params = mx.array(
-        [s_dim, e_dim, int(top_k), 1 if norm_topk_prob else 0], dtype=mx.uint32
-    )
-    topk_fparams = mx.array([float(route_scale)], dtype=mx.float32)
+    topk_params = _u32_buf(s_dim, e_dim, int(top_k), 1 if norm_topk_prob else 0)
+    topk_fparams = _f32_buf(float(route_scale))
     chosen, weights = _router_topk_norm_kernel()(
         inputs=[
             scores.reshape(-1),
@@ -1094,7 +1112,7 @@ def moe_weighted_sum_add_shared_fast(
         return None
     s_dim, k_dim, h_dim = int(routed.shape[0]), int(routed.shape[1]), int(routed.shape[2])
     total = s_dim * h_dim
-    shape_arr = mx.array([s_dim, k_dim, h_dim], dtype=mx.uint32)
+    shape_arr = _u32_buf(s_dim, k_dim, h_dim)
     out = _moe_weighted_sum_shared_kernel()(
         inputs=[
             routed.reshape(-1),
