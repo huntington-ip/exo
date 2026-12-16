@@ -438,14 +438,15 @@ void test_scheduler_pld_and_rollback() {
   }
   EXPECT_TRUE(sched.active_count() == 4);
 
-  // Prefill all 4 slots
-  for (int p = 0; p < 4; ++p) {
-    auto b = sched.plan_next_batch(32, nullptr, nullptr);
-    EXPECT_TRUE(!b.empty());
+  // Chunked prefill now packs all four prompts into one 36-row batch.
+  {
+    auto b = sched.plan_next_batch(40, nullptr, nullptr);
+    EXPECT_TRUE(b.tokens.size() == 36);
+    EXPECT_TRUE(b.active_slot_ids.size() == 4);
     std::vector<int32_t> next(b.tokens.size(), 8);  // Predict token 8 so suffix becomes [5,6,7,8] -> triggers PLD!
     std::vector<float> lps(b.tokens.size(), -0.1f);
     auto out = sched.commit_batch(b, next, lps, 2.0);
-    EXPECT_TRUE(out.emitted.size() == 1);
+    EXPECT_TRUE(out.emitted.size() == 4);
   }
 
   // Now all 4 slots decode TOGETHER in ONE fused B=4 batch with PLD drafting!
@@ -467,6 +468,173 @@ void test_scheduler_pld_and_rollback() {
 }
 
 // ----------------------------------------------------------------------------
+void test_sampling_prefix() {
+  using namespace dsv41::sched;
+  auto calls = [](std::vector<int32_t> proposals, std::vector<int32_t> samples) {
+    uint32_t draws = 0;
+    sample_verified_prefix(proposals, {99}, [&](uint32_t j) {
+      ++draws;
+      return samples.at(j);
+    });
+    return draws;
+  };
+  EXPECT_TRUE(calls({}, {8}) == 1);
+  EXPECT_TRUE(calls({1,2,3}, {4}) == 1);
+  EXPECT_TRUE(calls({1,2,3}, {1,4}) == 2);
+  EXPECT_TRUE(calls({1,2,3}, {1,2,3,4}) == 4);
+  EXPECT_TRUE(calls({1,99,3}, {1,99}) == 2);
+
+  ContinuousBatchScheduler scheduler(2, true, false, true, 3);
+  int32_t prompt[] = {5, 6};
+  dsv41_slot_request_t req{};
+  req.prompt_tokens = prompt;
+  req.prompt_len = 2;
+  req.request_id = 1;
+  req.seed = 42;
+  EXPECT_TRUE(scheduler.submit(req) == 0);
+  req.request_id = 2;
+  req.seed = 42ULL + (1ULL << 32);
+  EXPECT_TRUE(scheduler.submit(req) == 1);
+  std::mt19937 expected{42};
+  EXPECT_TRUE(scheduler.sampler_rng(0)() == expected());
+  EXPECT_TRUE(scheduler.sampler_rng(1)() != std::mt19937{42}());
+  EXPECT_TRUE(scheduler.sampler_rng(0)() == expected());
+  scheduler.cancel(1);
+  req.request_id = 3;
+  req.seed = 0;
+  EXPECT_TRUE(scheduler.submit_to_slot(req, 0, 0) == 0);
+  EXPECT_TRUE(scheduler.sampler_rng(0)() == std::mt19937{42}());
+}
+
+void test_window_boundary() {
+  using namespace dsv41;
+  auto propose = [](void*, uint32_t, int32_t, uint32_t count) {
+    return std::vector<int32_t>(count, 9);
+  };
+  for (uint32_t pos = kSlidingWindow - 5; pos <= kSlidingWindow + 1; ++pos) {
+    sched::ContinuousBatchScheduler scheduler(1, true, false, true, 5);
+    std::vector<int32_t> prompt(pos, 5);
+    dsv41_slot_request_t req{};
+    req.request_id = 1;
+    req.prompt_tokens = prompt.data();
+    req.prompt_len = pos;
+    req.max_new_tokens = 20;
+    EXPECT_TRUE(scheduler.submit_to_slot(req, 0, pos - 1) == 0);
+    auto pre = scheduler.plan_next_batch(40, nullptr, nullptr);
+    scheduler.commit_batch(pre, {6}, {0.f}, 1.);
+    auto batch = scheduler.plan_next_batch(40, propose, nullptr);
+    const uint32_t expected = pos < kSlidingWindow ? kSlidingWindow - pos : 5;
+    EXPECT_TRUE(batch.tokens.size() == expected);
+  }
+}
+
+void test_single_stream_draft_width() {
+  using namespace dsv41::sched;
+  DraftPrefix unlimited{0};
+  EXPECT_TRUE(unlimited.keep(-100));
+  DraftPrefix prefix{-0.75};
+  EXPECT_TRUE(prefix.keep(-0.5f));
+  EXPECT_TRUE(prefix.keep(-0.25f));
+  EXPECT_TRUE(!prefix.keep(-0.01f));
+  EXPECT_TRUE(!prefix.keep(1.0f));
+  DraftPrefix empty{-0.5};
+  EXPECT_TRUE(!empty.keep(-1.f));
+  auto propose = [](void*, uint32_t, int32_t, uint32_t count) {
+    return std::vector<int32_t>(count, 9);
+  };
+  for (uint32_t width = 1; width <= 4; ++width) {
+    ContinuousBatchScheduler scheduler(4, true, false, true, width + 1);
+    int32_t prompt[] = {1, 2, 3};
+    dsv41_slot_request_t req{};
+    req.request_id = 1;
+    req.prompt_tokens = prompt;
+    req.prompt_len = 3;
+    req.max_new_tokens = width + 4;  // Leave two tokens after a fully accepted round.
+    EXPECT_TRUE(scheduler.submit(req) == 0);
+    auto pre = scheduler.plan_next_batch(40, nullptr, nullptr);
+    scheduler.commit_batch(pre, {4, 5, 6}, {0.f, 0.f, 0.f}, 1.);
+    auto batch = scheduler.plan_next_batch(40, propose, nullptr);
+    EXPECT_TRUE(batch.tokens.size() == width + 1);
+    EXPECT_TRUE(batch.tokens.front() == 6);
+    EXPECT_TRUE(batch.drafted_tokens.front().size() == width);
+    auto out = scheduler.commit_batch(batch, std::vector<int32_t>(width + 1, 9),
+                                     std::vector<float>(width + 1), 1.);
+    EXPECT_TRUE(out.emitted.size() == width + 1);
+    auto last = scheduler.plan_next_batch(40, propose, nullptr);
+    EXPECT_TRUE(last.tokens.size() == 2);
+  }
+}
+
+void test_concurrent_prompt_lookup() {
+  using namespace dsv41::sched;
+  EXPECT_TRUE(prompt_lookup_draft({1,1,1,1}, 8).draft_tokens.empty());
+  EXPECT_TRUE(prompt_lookup_draft({1,2,1,2,1,2}, 8).draft_tokens.empty());
+  EXPECT_TRUE(prompt_lookup_draft({1,1,1,1,1,1,1}, 8).draft_tokens ==
+              std::vector<int32_t>({1}));
+
+  // The same suffix should draft again as soon as concurrency falls below four.
+  ContinuousBatchScheduler scheduler(4, true, true, true, 5);
+  std::vector<int32_t> prompt{5,6,7,8,9,10,5,6,7};
+  for (int i = 0; i < 4; ++i) {
+    dsv41_slot_request_t req{};
+    req.request_id = i + 1;
+    req.prompt_tokens = prompt.data();
+    req.prompt_len = prompt.size();
+    req.max_new_tokens = 20;
+    EXPECT_TRUE(scheduler.submit(req) == i);
+  }
+  auto pre = scheduler.plan_next_batch(40, nullptr, nullptr);
+  scheduler.commit_batch(pre, std::vector<int32_t>(36,8), std::vector<float>(36), 1.);
+  auto four = scheduler.plan_next_batch(40, nullptr, nullptr);
+  EXPECT_TRUE(four.tokens.size() == 4);
+  scheduler.cancel(4);
+  auto three = scheduler.plan_next_batch(40, nullptr, nullptr);
+  EXPECT_TRUE(three.tokens.size() == 9);
+  EXPECT_TRUE(three.drafted_tokens[0] == std::vector<int32_t>({9,10}));
+}
+
+void test_mixed_logit_rows() {
+  using namespace dsv41;
+  uint32_t ids[9]{};
+  EXPECT_TRUE(!row_local_verify(1, 1, ids));
+  EXPECT_TRUE(row_local_verify(2, 2, ids));
+  EXPECT_TRUE(row_local_verify(8, 8, ids));
+  EXPECT_TRUE(!row_local_verify(9, 9, ids));
+  EXPECT_TRUE(!row_local_verify(3, 1, ids));
+  ids[1] = 1;
+  EXPECT_TRUE(!row_local_verify(3, 3, ids));
+  sched::ContinuousBatchScheduler scheduler(4, false, false, false, 5);
+  std::vector<int32_t> prompt(9, 1);
+  for (int i = 0; i < 4; ++i) {
+    dsv41_slot_request_t req{};
+    req.request_id = i + 1;
+    req.prompt_tokens = prompt.data();
+    req.prompt_len = 9;
+    req.max_new_tokens = 4;
+    EXPECT_TRUE(scheduler.submit(req) == i);
+  }
+  // 32 prompt rows finish three slots. Next step combines three decode
+  // anchors with the last four prompt rows for slot 3.
+  for (int pass = 0; pass < 2; ++pass) {
+    auto b = scheduler.plan_next_batch(32, nullptr, nullptr);
+    EXPECT_TRUE(b.tokens.size() == (pass ? 7 : 32));
+    uint64_t mask = 0;
+    for (size_t i = 0; i < b.active_slot_ids.size(); ++i) {
+      const auto& slot = scheduler.slot(b.active_slot_ids[i]);
+      mask |= slot_logit_mask(b.row_offsets[i], b.row_counts[i], slot.prefilled,
+                              slot.prefill_cursor + b.row_counts[i] >= slot.prompt_len);
+    }
+    LogitRows rows(static_cast<uint32_t>(b.tokens.size()), mask);
+    EXPECT_TRUE(rows.count == (pass ? 4 : 3));
+    std::vector<int32_t> tokens(b.tokens.size(), -1);
+    for (unsigned i = 0; i < rows.count; ++i) tokens[rows.ids[i]] = 100 + i;
+    auto result = scheduler.commit_batch(b, tokens, std::vector<float>(tokens.size()), 1.);
+    EXPECT_TRUE(result.emitted.size() == rows.count);
+    for (unsigned i = 0; i < rows.count; ++i)
+      EXPECT_TRUE(result.emitted[i].token_id == 100 + int(i));
+  }
+}
+
 // 11. Safetensors Binary Parser + 1017/1214 Key Remap + Mixed-Version Guard
 // ----------------------------------------------------------------------------
 void write_mini_safetensors(const fs::path& p, const std::string& tname) {
@@ -916,6 +1084,11 @@ int main() {
   run_test("08_pcore_worker_and_zerocopy_mr", test_pcore_worker_zerocopy);
   run_test("09_engram_hash_and_6way_partition", test_engram_hash_and_partition);
   run_test("10_scheduler_pld_adaptive_dspark_b4_kv_rollback", test_scheduler_pld_and_rollback);
+  run_test("window_boundary", test_window_boundary);
+  run_test("sampling_prefix", test_sampling_prefix);
+  run_test("single_stream_draft_width", test_single_stream_draft_width);
+  run_test("concurrent_prompt_lookup", test_concurrent_prompt_lookup);
+  run_test("mixed_logit_rows", test_mixed_logit_rows);
   run_test("11_safetensors_parser_and_1017_1214_mix_guard", test_safetensors_and_mix_guard);
   run_test("12_metal_shader_abi_and_24_kernels_contract", test_metal_shader_contract);
   run_test("13_pure_cpp20_tokenizer_and_b4_http_sse_server", test_pure_cpp_http_server_b4);
