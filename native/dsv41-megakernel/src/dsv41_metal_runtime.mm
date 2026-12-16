@@ -581,6 +581,9 @@ struct dsv41_engine {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> library = nil;
+  id<MTLResidencySet> residency_set = nil;
+  id<NSObject> perf_activity = nil;
+  std::vector<id<MTLBuffer>> all_act_buffers;
   id<MTLSharedEvent> gpu_event = nil;
   id<MTLSharedEvent> cpu_event = nil;
   uint64_t gpu_event_val = 0;
@@ -605,6 +608,8 @@ struct dsv41_engine {
   uint32_t gpu_cores = 60;
   uint32_t backend_kind = 1;
   std::atomic<bool> shutdown_requested{false};
+  std::atomic<int64_t> last_gpu_ms{0};
+  std::thread keepalive_thread;
   std::mutex mtx;
   std::mt19937 rng{42};
 
@@ -641,10 +646,15 @@ inline id<MTLComputePipelineState> load_pipe(
   return pso;
 }
 
+thread_local std::vector<id<MTLBuffer>>* g_act_buf_sink = nullptr;
+
 inline id<MTLBuffer> alloc_act(id<MTLDevice> dev, size_t bytes) {
   const size_t sz = std::max<size_t>(bytes, 64u);
   id<MTLBuffer> b = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
-  if (b) std::memset([b contents], 0, sz);
+  if (b) {
+    std::memset([b contents], 0, sz);
+    if (g_act_buf_sink) g_act_buf_sink->push_back(b);
+  }
   return b;
 }
 
@@ -1285,7 +1295,9 @@ MetalStepOutput run_metal_forward_batched(
     const uint32_t* seq_positions,
     uint32_t S,
     float* out_full_logits = nullptr,
-    bool record_slot_history = true) {
+    bool record_slot_history = true,
+    bool compute_logits = true,
+    bool full_logits_last_row_only = false) {
   MetalStepOutput out;
   out.argmax_tokens.assign(S, 0);
   out.logprobs.assign(S, 0.0f);
@@ -1992,7 +2004,7 @@ MetalStepOutput run_metal_forward_batched(
     }
 
     // KERNEL 2C + 13A + 13B: Final Collapse RMSNorm + 128-TG Vocab-Sharded LM Head!
-    {
+    if (compute_logits) {
       KernelRunArgsHost args_end = make_run_args(eng, L - 1u, S);
       [enc setComputePipelineState:eng->pipes.final_collapse_rms_norm];
       [enc setBuffer:cur_streams offset:0 atIndex:0];
@@ -2084,39 +2096,50 @@ MetalStepOutput run_metal_forward_batched(
     }
   }
 
-  reduce_global_argmax(eng, S, out.argmax_tokens, out.logprobs);
+  if (compute_logits) {
+    reduce_global_argmax(eng, S, out.argmax_tokens, out.logprobs);
+  }
 
   // Optional full-vocab logit gather (used by parity tests & non-greedy sampling!)
-  if (out_full_logits != nullptr) {
+  if (compute_logits && out_full_logits != nullptr) {
     const auto* local_l = static_cast<const float*>([eng->acts.lm_logits_local contents]);
     const uint32_t V = cfg.vocab_size;
+    const uint32_t s_begin = (full_logits_last_row_only && S > 0u) ? (S - 1u) : 0u;
+    const uint32_t s_cnt = S - s_begin;
     if (plan.world_size > 1 && eng->transport) {
-      // Pad each rank's shard to max_shard_vocab for uniform all_gather
       const uint32_t max_v = (V + plan.world_size - 1u) / plan.world_size;
-      std::vector<float> send_pad(size_t(S) * max_v, -INFINITY);
-      for (uint32_t s = 0; s < S; ++s) {
-        std::memcpy(send_pad.data() + size_t(s) * max_v,
-                    local_l + size_t(s) * plan.vocab_count,
+      std::vector<float> send_pad(size_t(s_cnt) * max_v, -INFINITY);
+      for (uint32_t k = 0; k < s_cnt; ++k) {
+        std::memcpy(send_pad.data() + size_t(k) * max_v,
+                    local_l + size_t(s_begin + k) * plan.vocab_count,
                     size_t(plan.vocab_count) * sizeof(float));
       }
-      std::vector<float> gathered(size_t(plan.world_size) * S * max_v);
+      std::vector<float> gathered(size_t(plan.world_size) * s_cnt * max_v);
       eng->transport->all_gather(send_pad.data(), gathered.data(), send_pad.size() * sizeof(float));
       for (uint32_t r = 0; r < plan.world_size; ++r) {
         const auto rp = dsv41::build_tp_plan(cfg, r, plan.world_size);
-        for (uint32_t s = 0; s < S; ++s) {
-          std::memcpy(out_full_logits + size_t(s) * V + rp.vocab_start,
-                      gathered.data() + (size_t(r) * S + s) * max_v,
+        for (uint32_t k = 0; k < s_cnt; ++k) {
+          std::memcpy(out_full_logits + size_t(s_begin + k) * V + rp.vocab_start,
+                      gathered.data() + (size_t(r) * s_cnt + k) * max_v,
                       size_t(rp.vocab_count) * sizeof(float));
         }
       }
     } else {
-      std::memcpy(out_full_logits, local_l, size_t(S) * V * sizeof(float));
+      for (uint32_t k = 0; k < s_cnt; ++k) {
+        std::memcpy(out_full_logits + size_t(s_begin + k) * V,
+                    local_l + size_t(s_begin + k) * V,
+                    size_t(V) * sizeof(float));
+      }
     }
   }
 
   const double total_ms = elapsed_ms(t_step0);
   eng->sum_rdma_ms += rdma_ms_accum;
   eng->sum_gpu_ms += std::max(0.0, total_ms - rdma_ms_accum);
+  eng->last_gpu_ms.store(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count(),
+      std::memory_order_relaxed);
   return out;
 }
 
@@ -2820,6 +2843,8 @@ dsv41_engine_t* dsv41_engine_create(
     const uint32_t S_slots = eng->cfg.max_batch_slots;
     const uint32_t max_unique = B_max * eng->cfg.num_experts_per_tok;
 
+    eng->all_act_buffers.clear();
+    g_act_buf_sink = &eng->all_act_buffers;
     auto& a = eng->acts;
     a.row_meta = alloc_act(eng->device, size_t(B_max) * sizeof(BatchRowMetaHost));
     a.streams_a = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * H * sizeof(float));
@@ -2916,6 +2941,44 @@ dsv41_engine_t* dsv41_engine_create(
     a.probe_mbox = alloc_act(eng->device, sizeof(UmaMailboxHost));
     a.probe_ping_pong = alloc_act(eng->device, size_t(H) * sizeof(float));
     a.uma_mbox = alloc_act(eng->device, 256u);
+    g_act_buf_sink = nullptr;
+
+    // Pin ALL weight + KV + activation MTLBuffers in a permanent MTLResidencySet so macOS
+    // NEVER unwires our 81.5 GiB of GPU weights after a 2-3s idle pause!
+    if (@available(macOS 15.0, *)) {
+      std::vector<id<MTLAllocation>> allocs;
+      allocs.reserve(eng->weights.all_buffers.size() + eng->all_act_buffers.size());
+      uint64_t pinned_bytes = 0;
+      for (id<MTLBuffer> b : eng->weights.all_buffers) {
+        if (b) { allocs.push_back(b); pinned_bytes += [b length]; }
+      }
+      for (id<MTLBuffer> b : eng->all_act_buffers) {
+        if (b) { allocs.push_back(b); pinned_bytes += [b length]; }
+      }
+      MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+      rdesc.label = @"dsv41_megakernel_resident_weights";
+      rdesc.initialCapacity = allocs.size();
+      NSError* rerr = nil;
+      id<MTLResidencySet> rset = [eng->device newResidencySetWithDescriptor:rdesc error:&rerr];
+      if (rset) {
+        [rset addAllocations:allocs.data() count:allocs.size()];
+        [rset commit];
+        [rset requestResidency];
+        [eng->queue addResidencySet:rset];
+        eng->residency_set = rset;
+        std::fprintf(stderr,
+            "[dsv41-metal] Pinned %zu MTLBuffers (%.2f GiB) in permanent MTLResidencySet (rank=%u/%u)\n",
+            allocs.size(), double(pinned_bytes) / (1024.0 * 1024.0 * 1024.0),
+            eng->plan.rank, eng->plan.world_size);
+      } else {
+        std::fprintf(stderr, "[dsv41-metal] WARN: MTLResidencySet failed: %s\n",
+            rerr ? [[rerr localizedDescription] UTF8String] : "unknown");
+      }
+    }
+    // Prevent macOS App Nap & E-core throttling during idle between chat turns!
+    eng->perf_activity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                          reason:@"DeepSeek-V4.1 Metal megakernel low-latency inference"];
   }
   if (const char* env_uma = std::getenv("DSV41_USE_UMA_SYNC")) {
     eng->use_uma_sync = (std::atoi(env_uma) != 0);
@@ -2928,12 +2991,56 @@ dsv41_engine_t* dsv41_engine_create(
       opts->enable_adaptive_dspark != 0,
       dsv41::kDsparkBlockSize);
 
+  // Background 800ms GPU residency keepalive: keeps IOGPU's 2-second idle unwiring collector
+  // from evicting our 82.6 GiB MTLResidencySet between chat turns (<0.01% GPU overhead)!
+  if (eng->residency_set && eng->queue && eng->pipes.uma_signal_only) {
+    dsv41_engine* raw_eng = eng.get();
+    raw_eng->last_gpu_ms.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(),
+        std::memory_order_relaxed);
+    raw_eng->keepalive_thread = std::thread([raw_eng]() {
+      while (!raw_eng->shutdown_requested.load(std::memory_order_relaxed)) {
+        for (int k = 0; k < 8 && !raw_eng->shutdown_requested.load(std::memory_order_relaxed); ++k) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (raw_eng->shutdown_requested.load(std::memory_order_relaxed)) break;
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now_ms - raw_eng->last_gpu_ms.load(std::memory_order_relaxed) < 700) continue;
+        std::unique_lock<std::mutex> lk(raw_eng->mtx, std::try_to_lock);
+        if (!lk.owns_lock()) continue;
+        @autoreleasepool {
+          id<MTLCommandBuffer> cb = [raw_eng->queue commandBufferWithUnretainedReferences];
+          if (cb) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            uint32_t dummy_sig = 0u;
+            [enc setComputePipelineState:raw_eng->pipes.uma_signal_only];
+            [enc setBuffer:raw_eng->acts.dummy_f32 offset:0 atIndex:0];
+            [enc setBytes:&dummy_sig length:sizeof(dummy_sig) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+          }
+        }
+        raw_eng->last_gpu_ms.store(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
+      }
+    });
+  }
+
   return eng.release();
 }
 
 void dsv41_engine_destroy(dsv41_engine_t* engine) {
   if (!engine) return;
   dsv41_engine_request_shutdown(engine);
+  if (engine->keepalive_thread.joinable()) {
+    engine->keepalive_thread.join();
+  }
   for (uint32_t ei = 0; ei < 2u; ++ei) {
     if (engine->weights.engrams[ei].host_w_fd >= 0) {
       close(engine->weights.engrams[ei].host_w_fd);
@@ -2943,6 +3050,17 @@ void dsv41_engine_destroy(dsv41_engine_t* engine) {
       close(engine->weights.engrams[ei].host_s_fd);
       engine->weights.engrams[ei].host_s_fd = -1;
     }
+  }
+  if (engine->residency_set) {
+    if (@available(macOS 15.0, *)) {
+      if (engine->queue) [engine->queue removeResidencySet:engine->residency_set];
+      [engine->residency_set endResidency];
+    }
+    engine->residency_set = nil;
+  }
+  if (engine->perf_activity) {
+    [[NSProcessInfo processInfo] endActivity:engine->perf_activity];
+    engine->perf_activity = nil;
   }
   delete engine;
 }
@@ -3077,10 +3195,14 @@ int32_t dsv41_step_batch(
         run_metal_dspark_draft_batched(engine, pkt.draft_slot_ids, pkt.draft_anchors, B, prop_len);
       } else if (pkt.cmd == 1u && pkt.num_rows > 0u) {
         const uint32_t S = std::min<uint32_t>(pkt.num_rows, engine->max_rows_per_step);
+        const bool w_need_sampling = (pkt.flags & 1u) != 0u;
+        const bool w_compute_logits = (pkt.flags & 2u) == 0u;
+        const bool w_last_row_only = (pkt.flags & 4u) != 0u;
         std::vector<float> tmp_logits;
-        if (pkt.flags & 1u) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);
+        if (w_compute_logits && w_need_sampling) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);
         run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions, S,
-                                  (pkt.flags & 1u) ? tmp_logits.data() : nullptr, true);
+                                  (w_compute_logits && w_need_sampling) ? tmp_logits.data() : nullptr,
+                                  true, w_compute_logits, w_last_row_only);
       } else if (pkt.cmd == 3u) {
         const uint32_t sid = pkt.reset_slot_id & 7u;
         engine->slots[sid].reset();
@@ -3128,27 +3250,31 @@ int32_t dsv41_step_batch(
     pos_ids[i] = engine->slots[sid].seq_pos++;
   }
 
-  // Check if any slot in this batch requests non-greedy sampling (temperature > 0)
-  // Note: final prefill chunk ALSO samples the very first output token if temperature > 0!
+  // Check if any slot emits a token this step, and whether non-greedy sampling is needed
+  bool any_emits = false;
   bool need_sampling = false;
+  bool is_single_prefill_final = false;
   for (size_t bi = 0; bi < batch.active_slot_ids.size(); ++bi) {
     const uint32_t sid = batch.active_slot_ids[bi];
     const auto& slot_ref = engine->scheduler->slot(sid);
-    if (slot_ref.temperature > 1e-6f) {
-      const bool emits_this_step =
-          slot_ref.prefilled || (slot_ref.prefill_cursor + batch.row_counts[bi] >= slot_ref.prompt_len);
-      if (emits_this_step) {
-        need_sampling = true;
-        break;
+    const bool emits_this_step =
+        slot_ref.prefilled || (slot_ref.prefill_cursor + batch.row_counts[bi] >= slot_ref.prompt_len);
+    if (emits_this_step) {
+      any_emits = true;
+      if (slot_ref.temperature > 1e-6f) need_sampling = true;
+      if (!slot_ref.prefilled && batch.active_slot_ids.size() == 1u) {
+        is_single_prefill_final = true;
       }
     }
   }
+  const bool compute_logits = any_emits;
+  const bool last_row_only = is_single_prefill_final && need_sampling;
 
   if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
     dsv41::StepControlPacket pkt{};
     pkt.cmd = 1u;
     pkt.num_rows = S;
-    pkt.flags = need_sampling ? 1u : 0u;  // bit0 => lockstep full-logits all_gather
+    pkt.flags = (need_sampling ? 1u : 0u) | (compute_logits ? 0u : 2u) | (last_row_only ? 4u : 0u);
     for (uint32_t i = 0; i < S; ++i) {
       pkt.tokens[i] = batch.tokens[i];
       pkt.slot_ids[i] = batch.slot_ids[i];
@@ -3158,10 +3284,11 @@ int32_t dsv41_step_batch(
   }
 
   std::vector<float> full_logits;
-  if (need_sampling) full_logits.resize(size_t(S) * engine->cfg.vocab_size);
+  if (compute_logits && need_sampling) full_logits.resize(size_t(S) * engine->cfg.vocab_size);
   auto res = run_metal_forward_batched(
       engine, batch.tokens.data(), batch.slot_ids.data(), pos_ids.data(), S,
-      need_sampling ? full_logits.data() : nullptr, true);
+      (compute_logits && need_sampling) ? full_logits.data() : nullptr,
+      true, compute_logits, last_row_only);
 
   // Apply temperature/top_p/min_p/top_k sampling for non-greedy slots
   if (need_sampling) {
