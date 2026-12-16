@@ -88,7 +88,7 @@ void AdaptiveDsparkController::record_draft_round(
   ++window_rounds_;
 
   if (window_rounds_ >= 4) {
-    if (cumulative_loss_ms_ > 0.75 * base_ms) {
+    if (cumulative_loss_ms_ > 1.50 * base_ms) {
       cooldown_remaining_ = backoff_len_;
       backoff_len_ = std::min<uint32_t>(128u, backoff_len_ * 2u);
       cumulative_loss_ms_ = 0.0;
@@ -160,6 +160,36 @@ int32_t ContinuousBatchScheduler::submit(const dsv41_slot_request_t& req) {
   return -11;  // EAGAIN (all slots busy)
 }
 
+int32_t ContinuousBatchScheduler::submit_to_slot(
+    const dsv41_slot_request_t& req, uint32_t slot_id, uint32_t prefix_skip) {
+  if (!req.prompt_tokens || req.prompt_len == 0 || slot_id >= max_slots_) return -22;
+  auto& s = slots_[slot_id];
+  if (s.active) return -11;
+  s.active = true;
+  s.prefilled = false;
+  s.slot_id = slot_id;
+  s.request_id = req.request_id;
+  s.history.assign(req.prompt_tokens, req.prompt_tokens + req.prompt_len);
+  s.prompt_len = req.prompt_len;
+  s.prefill_cursor = std::min<uint32_t>(prefix_skip, (req.prompt_len > 1u) ? (req.prompt_len - 1u) : 0u);
+  s.max_new_tokens = req.max_new_tokens > 0 ? req.max_new_tokens : 4096;
+  s.emitted_tokens = 0;
+  s.temperature = req.temperature;
+  s.top_p = req.top_p > 0.0f ? req.top_p : 1.0f;
+  s.min_p = req.min_p;
+  s.top_k = req.top_k;
+  s.rng_state = req.seed ? req.seed : 42ULL;
+  s.eos_tokens.clear();
+  if (req.eos_tokens && req.eos_count > 0) {
+    for (uint32_t e = 0; e < req.eos_count; ++e) {
+      s.eos_tokens.insert(req.eos_tokens[e]);
+    }
+  }
+  s.pending_anchor_token = s.history.back();
+  s.dspark_ctrl = AdaptiveDsparkController(enable_adaptive_dspark_);
+  return static_cast<int32_t>(slot_id);
+}
+
 int32_t ContinuousBatchScheduler::cancel(uint64_t request_id) {
   for (auto& s : slots_) {
     if (s.active && s.request_id == request_id) {
@@ -185,21 +215,56 @@ ScheduledBatch ContinuousBatchScheduler::plan_next_batch(
   ScheduledBatch b{};
   uint32_t row_budget = kMaxVerifyRows;
 
-  // Priority 0: drain chunked prefill for any unprefilled slot cleanly within kMaxVerifyRows
-  // so GPU activation scratch buffers (sized for kMaxVerifyRows) can NEVER overflow!
-  for (auto& s : slots_) {
-    if (!s.active || s.prefilled) continue;
-    const uint32_t rem = s.prompt_len - s.prefill_cursor;
-    const uint32_t cap = std::min<uint32_t>(std::max<uint32_t>(1u, prefill_chunk_size), kMaxVerifyRows);
-    const uint32_t take = std::min<uint32_t>(rem, cap);
-    b.active_slot_ids.push_back(s.slot_id);
-    b.row_offsets.push_back(0u);
-    b.row_counts.push_back(take);
-    b.draft_sources.push_back(0);
-    b.drafted_tokens.emplace_back();
-    for (uint32_t j = 0; j < take; ++j) {
-      b.tokens.push_back(s.history[s.prefill_cursor + j]);
+  // Priority 0 (Sarathi-Serve Chunked-Prefill + Decode Co-Batching + Shortest-Prefill-First):
+  // Whenever any slot has pending prefill, NEVER starve short prompts or active decoding streams:
+  //   1) Co-batch 1 decode row for every already-prefilled active slot so streaming users keep getting tokens.
+  //   2) Fill the remaining row budget with unprefilled slots in Shortest-Remaining-Prefill-First order
+  //      so a short "hello" (~12 tok) jumps ahead of a 4,000-tok OpenCode prompt and finishes in 1 step!
+  std::vector<uint32_t> unprefilled_ids;
+  for (const auto& s : slots_) {
+    if (s.active && !s.prefilled) unprefilled_ids.push_back(s.slot_id);
+  }
+  if (!unprefilled_ids.empty()) {
+    std::sort(unprefilled_ids.begin(), unprefilled_ids.end(), [this](uint32_t a, uint32_t b_id) {
+      const uint32_t rem_a = slots_[a].prompt_len - slots_[a].prefill_cursor;
+      const uint32_t rem_b = slots_[b_id].prompt_len - slots_[b_id].prefill_cursor;
+      return rem_a < rem_b;
+    });
+
+    // Reserve at least 1 row for prefill progress, pack active decoding slots first (1 row each)
+    for (auto& s : slots_) {
+      if (!s.active || !s.prefilled) continue;
+      if (row_budget <= 1u) break;
+      const uint32_t off = static_cast<uint32_t>(b.tokens.size());
+      b.active_slot_ids.push_back(s.slot_id);
+      b.row_offsets.push_back(off);
+      b.row_counts.push_back(1u);
+      b.draft_sources.push_back(0);
+      b.drafted_tokens.emplace_back();
+      b.tokens.push_back(s.pending_anchor_token);
       b.slot_ids.push_back(s.slot_id);
+      row_budget -= 1u;
+    }
+
+    // Pack unprefilled slots shortest-remaining-first within remaining row_budget & prefill_chunk_size
+    uint32_t prefill_cap = std::min<uint32_t>(std::max<uint32_t>(1u, prefill_chunk_size), row_budget);
+    for (uint32_t sid : unprefilled_ids) {
+      if (prefill_cap == 0u) break;
+      auto& s = slots_[sid];
+      const uint32_t rem = s.prompt_len - s.prefill_cursor;
+      const uint32_t take = std::min<uint32_t>(rem, prefill_cap);
+      if (take == 0u) continue;
+      const uint32_t off = static_cast<uint32_t>(b.tokens.size());
+      b.active_slot_ids.push_back(s.slot_id);
+      b.row_offsets.push_back(off);
+      b.row_counts.push_back(take);
+      b.draft_sources.push_back(0);
+      b.drafted_tokens.emplace_back();
+      for (uint32_t j = 0; j < take; ++j) {
+        b.tokens.push_back(s.history[s.prefill_cursor + j]);
+        b.slot_ids.push_back(s.slot_id);
+      }
+      prefill_cap -= take;
     }
     return b;
   }

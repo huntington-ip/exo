@@ -109,6 +109,8 @@ class ContinuousBatchScheduler {
       uint32_t dspark_block_size = kDsparkBlockSize);
 
   int32_t submit(const dsv41_slot_request_t& req);
+  int32_t submit_to_slot(const dsv41_slot_request_t& req, uint32_t slot_id, uint32_t prefix_skip);
+  bool is_slot_active(uint32_t slot_id) const noexcept { return slot_id < slots_.size() && slots_[slot_id].active; }
   int32_t cancel(uint64_t request_id);
   uint32_t active_count() const noexcept;
 

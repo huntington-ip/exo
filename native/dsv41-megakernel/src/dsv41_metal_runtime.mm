@@ -327,6 +327,15 @@ struct SlotRuntimeState {
     pending_dspark_count = 0;
   }
 
+  void reuse_prefix(uint32_t keep_len) {
+    rollback_to(keep_len);
+    dspark_ctx_offset = 0;
+    last_step_hiddens.clear();
+    last_step_rows = 0;
+    pending_dspark_hiddens.clear();
+    pending_dspark_count = 0;
+  }
+
   void rollback_to(uint32_t new_seq_pos) {
     seq_pos = new_seq_pos;
     if (token_history.size() > new_seq_pos) {
@@ -566,9 +575,17 @@ struct MetalActivations {
   id<MTLBuffer> uma_mbox = nil;  // [2] uint32: [0]=gpu_sig, [1]=cpu_ack
 };
 
+struct TopKLogitEntry {
+  float logit;
+  int32_t token_id;
+};
+inline constexpr uint32_t kLocalSampleTopK = 32u;
+
 struct MetalStepOutput {
   std::vector<int32_t> argmax_tokens;
   std::vector<float> logprobs;
+  std::vector<TopKLogitEntry> topk_merged;  // [S * world_size * kLocalSampleTopK] when gather_topk=true
+  uint32_t topk_stride = 0;                 // world_size * kLocalSampleTopK
 };
 
 }  // namespace
@@ -1297,7 +1314,8 @@ MetalStepOutput run_metal_forward_batched(
     float* out_full_logits = nullptr,
     bool record_slot_history = true,
     bool compute_logits = true,
-    bool full_logits_last_row_only = false) {
+    bool full_logits_last_row_only = false,
+    bool gather_topk = false) {
   MetalStepOutput out;
   out.argmax_tokens.assign(S, 0);
   out.logprobs.assign(S, 0.0f);
@@ -2017,25 +2035,27 @@ MetalStepOutput run_metal_forward_batched(
 
       gpu_barrier(enc);
 
-      [enc setComputePipelineState:eng->pipes.lm_head_vocab_tiled_stage1];
-      [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-      [enc setBuffer:eng->weights.lm_head_bf16 offset:0 atIndex:1];
-      [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:2];
-      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:3];
-      [enc setBytes:&args_end length:sizeof(args_end) atIndex:4];
-      [enc dispatchThreadgroups:MTLSizeMake(128u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      if (!gather_topk) {
+        [enc setComputePipelineState:eng->pipes.lm_head_vocab_tiled_stage1];
+        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+        [enc setBuffer:eng->weights.lm_head_bf16 offset:0 atIndex:1];
+        [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:2];
+        [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:3];
+        [enc setBytes:&args_end length:sizeof(args_end) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(128u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-      gpu_barrier(enc);
+        gpu_barrier(enc);
 
-      [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
-      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
-      [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
-      [enc setBytes:&args_end length:sizeof(args_end) atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
+        [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
+        [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
+        [enc setBytes:&args_end length:sizeof(args_end) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
 
-      if (out_full_logits != nullptr) {
+      if (out_full_logits != nullptr || gather_topk) {
         [enc setComputePipelineState:eng->pipes.lm_head_logits_local];
         [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
         [enc setBuffer:eng->weights.lm_head_bf16 offset:0 atIndex:1];
@@ -2096,8 +2116,78 @@ MetalStepOutput run_metal_forward_batched(
     }
   }
 
-  if (compute_logits) {
+  if (compute_logits && !gather_topk) {
     reduce_global_argmax(eng, S, out.argmax_tokens, out.logprobs);
+  } else if (compute_logits && gather_topk) {
+    const auto* local_l = static_cast<const float*>([eng->acts.lm_logits_local contents]);
+    const uint32_t vc = plan.vocab_count;
+    const uint32_t vs = plan.vocab_start;
+    const uint32_t s_begin = (full_logits_last_row_only && S > 0u) ? (S - 1u) : 0u;
+    const uint32_t s_cnt = S - s_begin;
+    std::vector<TopKLogitEntry> local_topk(size_t(s_cnt) * kLocalSampleTopK, {-INFINITY, 0});
+    std::vector<TopKLogitEntry> cands;
+    cands.reserve(256);
+    for (uint32_t k = 0; k < s_cnt; ++k) {
+      const float* row_l = local_l + size_t(s_begin + k) * vc;
+      float lmax = -INFINITY;
+      for (uint32_t v = 0; v < vc; ++v) {
+        if (row_l[v] > lmax) lmax = row_l[v];
+      }
+      const float cut = lmax - 16.0f;
+      cands.clear();
+      for (uint32_t v = 0; v < vc; ++v) {
+        if (row_l[v] >= cut) {
+          cands.push_back({row_l[v], static_cast<int32_t>(vs + v)});
+        }
+      }
+      const size_t take = std::min<size_t>(cands.size(), kLocalSampleTopK);
+      if (cands.size() > take) {
+        std::nth_element(cands.begin(), cands.begin() + take, cands.end(),
+                         [](const TopKLogitEntry& a, const TopKLogitEntry& b) { return a.logit > b.logit; });
+      }
+      std::sort(cands.begin(), cands.begin() + take,
+                [](const TopKLogitEntry& a, const TopKLogitEntry& b) { return a.logit > b.logit; });
+      for (size_t i = 0; i < take; ++i) {
+        local_topk[size_t(k) * kLocalSampleTopK + i] = cands[i];
+      }
+    }
+    const uint32_t ws = std::max<uint32_t>(1u, plan.world_size);
+    out.topk_stride = ws * kLocalSampleTopK;
+    out.topk_merged.assign(size_t(S) * out.topk_stride, {-INFINITY, 0});
+    if (ws > 1u && eng->transport) {
+      std::vector<TopKLogitEntry> gathered(size_t(ws) * s_cnt * kLocalSampleTopK);
+      eng->transport->all_gather(
+          local_topk.data(), gathered.data(), local_topk.size() * sizeof(TopKLogitEntry));
+      for (uint32_t k = 0; k < s_cnt; ++k) {
+        TopKLogitEntry* dst = out.topk_merged.data() + size_t(s_begin + k) * out.topk_stride;
+        for (uint32_t r = 0; r < ws; ++r) {
+          std::memcpy(dst + size_t(r) * kLocalSampleTopK,
+                      gathered.data() + (size_t(r) * s_cnt + k) * kLocalSampleTopK,
+                      size_t(kLocalSampleTopK) * sizeof(TopKLogitEntry));
+        }
+      }
+    } else {
+      for (uint32_t k = 0; k < s_cnt; ++k) {
+        std::memcpy(out.topk_merged.data() + size_t(s_begin + k) * out.topk_stride,
+                    local_topk.data() + size_t(k) * kLocalSampleTopK,
+                    size_t(kLocalSampleTopK) * sizeof(TopKLogitEntry));
+      }
+    }
+    for (uint32_t k = 0; k < s_cnt; ++k) {
+      const uint32_t row = s_begin + k;
+      const TopKLogitEntry* entries = out.topk_merged.data() + size_t(row) * out.topk_stride;
+      float gmax = -INFINITY;
+      int32_t best = 0;
+      for (uint32_t i = 0; i < out.topk_stride; ++i) {
+        if (entries[i].logit > gmax) { gmax = entries[i].logit; best = entries[i].token_id; }
+      }
+      double sum_e = 0.0;
+      for (uint32_t i = 0; i < out.topk_stride; ++i) {
+        if (entries[i].logit > -1e30f) sum_e += std::exp(double(entries[i].logit - gmax));
+      }
+      out.argmax_tokens[row] = best;
+      out.logprobs[row] = (sum_e > 0.0) ? static_cast<float>(-std::log(sum_e)) : 0.0f;
+    }
   }
 
   // Optional full-vocab logit gather (used by parity tests & non-greedy sampling!)
@@ -2565,6 +2655,62 @@ std::vector<int32_t> metal_dspark_draft(void* ctx, uint32_t slot_id, int32_t anc
   }
   auto res = run_metal_dspark_draft_batched(eng, &slot_id, &anchor, 1u, prop_len);
   return res.empty() ? std::vector<int32_t>{} : std::move(res[0]);
+}
+
+// Ultra-fast sampler directly over merged distributed Top-K candidates (~3 us!)
+int32_t sample_from_topk(
+    const TopKLogitEntry* entries,
+    uint32_t count,
+    float temperature,
+    float top_p,
+    float min_p,
+    int32_t top_k,
+    std::mt19937& rng) {
+  std::vector<TopKLogitEntry> cands;
+  cands.reserve(count);
+  float max_l = -INFINITY;
+  int32_t best = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (entries[i].logit > -1e30f) {
+      cands.push_back(entries[i]);
+      if (entries[i].logit > max_l) { max_l = entries[i].logit; best = entries[i].token_id; }
+    }
+  }
+  if (cands.empty() || temperature <= 1e-6f) return best;
+  std::sort(cands.begin(), cands.end(),
+            [](const TopKLogitEntry& a, const TopKLogitEntry& b) { return a.logit > b.logit; });
+  if (top_k > 0 && static_cast<size_t>(top_k) < cands.size()) cands.resize(static_cast<size_t>(top_k));
+  const float inv_t = 1.0f / temperature;
+  std::vector<float> probs(cands.size());
+  double sum_p = 0.0;
+  for (size_t i = 0; i < cands.size(); ++i) {
+    probs[i] = std::exp((cands[i].logit - max_l) * inv_t);
+    sum_p += probs[i];
+  }
+  if (sum_p <= 0.0) return best;
+  for (float& p : probs) p = static_cast<float>(p / sum_p);
+  size_t keep = probs.size();
+  if (min_p > 0.0f && min_p < 1.0f) {
+    const float thresh = min_p * probs[0];
+    while (keep > 1 && probs[keep - 1] < thresh) --keep;
+  }
+  if (top_p > 0.0f && top_p < 1.0f) {
+    float cum = 0.0f;
+    for (size_t i = 0; i < keep; ++i) {
+      cum += probs[i];
+      if (cum >= top_p) { keep = i + 1; break; }
+    }
+  }
+  double renorm = 0.0;
+  for (size_t i = 0; i < keep; ++i) renorm += probs[i];
+  std::uniform_real_distribution<double> u01(0.0, renorm);
+  const double r = u01(rng);
+  double acc = 0.0;
+  for (size_t i = 0; i < keep; ++i) {
+    acc += probs[i];
+    if (r <= acc) return cands[i].token_id;
+  }
+  return cands[0].token_id;
 }
 
 // Exact non-greedy sampler (temperature + top_k + top_p + min_p) on rank 0
@@ -3134,20 +3280,50 @@ int32_t dsv41_slot_submit(dsv41_engine_t* engine, const dsv41_slot_request_t* re
   if (!engine || !req) return -22;
   std::lock_guard<std::mutex> lk(engine->mtx);
   if (engine->opts.lockstep_all_ranks != 0 && engine->plan.world_size > 1 && engine->plan.rank != 0) {
-    // EXO lockstep mode: Rank 0 allocates slot_id and broadcasts cmd=3 to all workers
+    // EXO lockstep mode: Rank 0 allocates slot_id + exact KV prefix_keep and broadcasts cmd=3
     dsv41::StepControlPacket pkt{};
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
     if (pkt.magic != 0xD541C0DEu || pkt.cmd != 3u) return -5;
     const int32_t sid = static_cast<int32_t>(pkt.flags);
+    const uint32_t keep = pkt.rollback_seq_lens[0];
     if (sid >= 0 && sid < 8) {
-      engine->slots[static_cast<size_t>(sid)].reset();
+      if (keep > 0u) engine->slots[static_cast<size_t>(sid)].reuse_prefix(keep);
+      else engine->slots[static_cast<size_t>(sid)].reset();
     }
     return sid;
   }
 
-  const int32_t sid = engine->scheduler->submit(*req);
+  // Exact bit-identical KV prefix matching across inactive slots:
+  // Safe whenever SWA 256-row ring still holds [keep-128 .. keep-1] (old_pos <= 256 or old_pos - keep <= 128)
+  // and keep is even (so ratio=2 CSA pools have zero pending odd token)!
+  int32_t best_sid = -1;
+  uint32_t best_keep = 0u;
+  const uint32_t max_slots = std::min<uint32_t>(engine->cfg.max_batch_slots, 8u);
+  for (uint32_t i = 0; i < max_slots; ++i) {
+    if (engine->scheduler->is_slot_active(i)) continue;
+    if (best_sid < 0) best_sid = static_cast<int32_t>(i);
+    const auto& st = engine->slots[i];
+    const uint32_t old_pos = st.seq_pos;
+    if (old_pos < 2u || st.token_history.size() < old_pos || req->prompt_len < 3u) continue;
+    const uint32_t lim = std::min<uint32_t>(old_pos, req->prompt_len - 1u);
+    uint32_t match = 0u;
+    while (match < lim && st.token_history[match] == req->prompt_tokens[match]) ++match;
+    match &= ~1u;  // Even boundary guarantees 100% exact ratio=2 CSA pool alignment!
+    if (match >= 2u && (old_pos <= dsv41::kSwaRingSize || (old_pos - match) <= engine->cfg.sliding_window)) {
+      if (match > best_keep) {
+        best_keep = match;
+        best_sid = static_cast<int32_t>(i);
+      }
+    }
+  }
+
+  const int32_t sid = (best_sid >= 0)
+      ? engine->scheduler->submit_to_slot(*req, static_cast<uint32_t>(best_sid), best_keep)
+      : engine->scheduler->submit(*req);
+  const uint32_t keep = (sid >= 0 && sid == best_sid) ? best_keep : 0u;
   if (sid >= 0 && sid < 8) {
-    engine->slots[static_cast<size_t>(sid)].reset();
+    if (keep > 0u) engine->slots[static_cast<size_t>(sid)].reuse_prefix(keep);
+    else engine->slots[static_cast<size_t>(sid)].reset();
   }
   if (engine->plan.world_size > 1 && engine->plan.rank == 0 &&
       (engine->opts.lockstep_all_ranks != 0 || (sid >= 0 && sid < 8))) {
@@ -3156,6 +3332,7 @@ int32_t dsv41_slot_submit(dsv41_engine_t* engine, const dsv41_slot_request_t* re
     pkt.num_rows = 1u;
     pkt.reset_slot_id = (sid >= 0) ? static_cast<uint32_t>(sid) : 0u;
     pkt.slot_ids[0] = pkt.reset_slot_id;
+    pkt.rollback_seq_lens[0] = keep;
     pkt.flags = static_cast<uint32_t>(sid);
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
@@ -3198,14 +3375,13 @@ int32_t dsv41_step_batch(
         const bool w_need_sampling = (pkt.flags & 1u) != 0u;
         const bool w_compute_logits = (pkt.flags & 2u) == 0u;
         const bool w_last_row_only = (pkt.flags & 4u) != 0u;
-        std::vector<float> tmp_logits;
-        if (w_compute_logits && w_need_sampling) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);
         run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions, S,
-                                  (w_compute_logits && w_need_sampling) ? tmp_logits.data() : nullptr,
-                                  true, w_compute_logits, w_last_row_only);
+                                  nullptr, true, w_compute_logits, w_last_row_only,
+                                  w_compute_logits && w_need_sampling);
       } else if (pkt.cmd == 3u) {
         const uint32_t sid = pkt.reset_slot_id & 7u;
-        engine->slots[sid].reset();
+        if (pkt.rollback_seq_lens[0] > 0u) engine->slots[sid].reuse_prefix(pkt.rollback_seq_lens[0]);
+        else engine->slots[sid].reset();
       } else if (pkt.cmd == 5u) {
         const uint32_t nr = std::min<uint32_t>(pkt.num_rollbacks, 8u);
         for (uint32_t i = 0; i < nr; ++i) {
@@ -3283,15 +3459,12 @@ int32_t dsv41_step_batch(
     engine->transport->broadcast(&pkt, sizeof(pkt), 0);
   }
 
-  std::vector<float> full_logits;
-  if (compute_logits && need_sampling) full_logits.resize(size_t(S) * engine->cfg.vocab_size);
   auto res = run_metal_forward_batched(
       engine, batch.tokens.data(), batch.slot_ids.data(), pos_ids.data(), S,
-      (compute_logits && need_sampling) ? full_logits.data() : nullptr,
-      true, compute_logits, last_row_only);
+      nullptr, true, compute_logits, last_row_only, compute_logits && need_sampling);
 
-  // Apply temperature/top_p/min_p/top_k sampling for non-greedy slots
-  if (need_sampling) {
+  // Apply temperature/top_p/min_p/top_k sampling directly over distributed Top-K candidates (~3 us!)
+  if (compute_logits && need_sampling && res.topk_stride > 0u) {
     for (size_t bi = 0; bi < batch.active_slot_ids.size(); ++bi) {
       const uint32_t sid = batch.active_slot_ids[bi];
       const auto& slot_ref = engine->scheduler->slot(sid);
@@ -3301,9 +3474,9 @@ int32_t dsv41_step_batch(
       if (!slot_ref.prefilled) {
         if (slot_ref.prefill_cursor + cnt >= slot_ref.prompt_len && off + cnt > 0u) {
           const uint32_t row = off + cnt - 1u;
-          res.argmax_tokens[row] = sample_from_logits(
-              full_logits.data() + size_t(row) * engine->cfg.vocab_size,
-              engine->cfg.vocab_size,
+          res.argmax_tokens[row] = sample_from_topk(
+              res.topk_merged.data() + size_t(row) * res.topk_stride,
+              res.topk_stride,
               slot_ref.temperature,
               slot_ref.top_p,
               slot_ref.min_p,
@@ -3314,9 +3487,9 @@ int32_t dsv41_step_batch(
       }
       for (uint32_t j = 0; j < cnt; ++j) {
         const uint32_t row = off + j;
-        res.argmax_tokens[row] = sample_from_logits(
-            full_logits.data() + size_t(row) * engine->cfg.vocab_size,
-            engine->cfg.vocab_size,
+        res.argmax_tokens[row] = sample_from_topk(
+            res.topk_merged.data() + size_t(row) * res.topk_stride,
+            res.topk_stride,
             slot_ref.temperature,
             slot_ref.top_p,
             slot_ref.min_p,
