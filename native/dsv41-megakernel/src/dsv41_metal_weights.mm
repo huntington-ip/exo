@@ -95,12 +95,19 @@ struct PreadShards {
   }
 };
 
+std::mutex g_weight_buf_mtx;
+std::vector<id<MTLBuffer>>* g_weight_buf_sink = nullptr;
+
 inline id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes, uint64_t& counter, bool zero = true) {
   const size_t sz = std::max<size_t>(bytes, 64u);
   id<MTLBuffer> b = [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
   if (b) {
     if (zero) std::memset([b contents], 0, sz);
     counter += sz;
+    if (g_weight_buf_sink) {
+      std::lock_guard<std::mutex> lk(g_weight_buf_mtx);
+      g_weight_buf_sink->push_back(b);
+    }
   }
   return b;
 }
@@ -638,6 +645,8 @@ bool load_sharded_metal_weights(
   const uint32_t E = cfg.n_routed_experts;
 
   uint64_t gpu_bytes = 0;
+  out_weights.all_buffers.clear();
+  g_weight_buf_sink = &out_weights.all_buffers;
   std::atomic<uint32_t> missing_count{0};
   std::vector<uint8_t> main_wbuf;
   std::vector<uint8_t> main_sbuf;
@@ -893,6 +902,7 @@ bool load_sharded_metal_weights(
 
   atomic_gpu_bytes.fetch_add(extra_bytes, std::memory_order_relaxed);
   const auto t1 = std::chrono::steady_clock::now();
+  g_weight_buf_sink = nullptr;
   out_weights.loaded = true;
   out_weights.total_gpu_bytes = atomic_gpu_bytes.load();
   out_weights.load_seconds = std::chrono::duration<double>(t1 - t0).count();

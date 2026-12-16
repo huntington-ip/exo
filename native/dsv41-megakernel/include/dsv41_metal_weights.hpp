@@ -128,6 +128,7 @@ struct MetalDsparkWeights {
 
 struct MetalModelWeights {
   bool loaded = false;
+  std::vector<id<MTLBuffer>> all_buffers;
   uint64_t total_gpu_bytes = 0;
   double load_seconds = 0.0;
   std::string detected_version;
