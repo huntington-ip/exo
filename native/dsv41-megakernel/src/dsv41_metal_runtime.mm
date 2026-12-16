@@ -332,12 +332,12 @@ struct SlotRuntimeState {
     if (token_history.size() > new_seq_pos) {
       token_history.resize(new_seq_pos);
     }
-    // Ratio=1 (L2) -> csa_len = new_seq_pos; Ratio=2 (L8/L14/L20) -> csa_len = new_seq_pos / 2.
+    // Ratio=2 (L2/L8/L14) -> csa_len = new_seq_pos / 2; Ratio=1 (L20) -> csa_len = new_seq_pos.
     // Pending odd token (when new_seq_pos is odd) is STILL intact in pending_ring[(new_seq_pos-1)/2 & 7]!
-    csa_len[0] = new_seq_pos;
+    csa_len[0] = new_seq_pos / 2u;
     csa_len[1] = new_seq_pos / 2u;
     csa_len[2] = new_seq_pos / 2u;
-    csa_len[3] = new_seq_pos / 2u;
+    csa_len[3] = new_seq_pos;
   }
 
   void commit_last_step_hiddens(uint32_t accepted_rows, uint32_t hidden_3x) {
@@ -416,9 +416,14 @@ inline void cpu_spin_pause() noexcept {
 struct MetalPipelines {
   id<MTLComputePipelineState> embed_init_streams = nil;
   id<MTLComputePipelineState> mhc_collapse_and_norm = nil;
+  id<MTLComputePipelineState> mhc_collapse_rms_and_flat_rms = nil;
+  id<MTLComputePipelineState> mhc_fn_proj_bf16_splitk = nil;
+  id<MTLComputePipelineState> mhc_sinkhorn_finalize = nil;
   id<MTLComputePipelineState> mhc_expand_dual_slice_bf16 = nil;
   id<MTLComputePipelineState> final_collapse_rms_norm = nil;
+  id<MTLComputePipelineState> f32_to_f16_flat = nil;
   id<MTLComputePipelineState> mxfp8_gemm_tiled = nil;
+  id<MTLComputePipelineState> mxfp8_gemm_f16x = nil;
   id<MTLComputePipelineState> f32_gemm_tiled = nil;
   id<MTLComputePipelineState> rms_norm_rows = nil;
   id<MTLComputePipelineState> rope_q_and_kv_append = nil;
@@ -434,7 +439,9 @@ struct MetalPipelines {
   id<MTLComputePipelineState> sparse_mla_2kv_splitk = nil;
   id<MTLComputePipelineState> sparse_mla_splitk_reduce_invrope = nil;
   id<MTLComputePipelineState> attn_oa_group_sparse_mxfp8 = nil;
+  id<MTLComputePipelineState> attn_oa_group_sparse_mxfp8_f16x = nil;
   id<MTLComputePipelineState> moe_router_score_f32 = nil;
+  id<MTLComputePipelineState> moe_router_score_bf16 = nil;
   id<MTLComputePipelineState> moe_router_topk_dedup = nil;
   id<MTLComputePipelineState> moe_routed_mxfp4_gate_up_2d = nil;
   id<MTLComputePipelineState> moe_shared_mxfp8_gate_up_2d = nil;
@@ -454,8 +461,10 @@ struct MetalPipelines {
   id<MTLComputePipelineState> dspark_q_blk_kv_rope = nil;
   id<MTLComputePipelineState> dspark_block_attn = nil;
   id<MTLComputePipelineState> dspark_markov_step_stage1 = nil;
-  // Probe
+  // Probe & UMA Coherent RDMA Sync
   id<MTLComputePipelineState> persistent_superkernel_probe = nil;
+  id<MTLComputePipelineState> uma_signal_only = nil;
+  id<MTLComputePipelineState> uma_signal_and_wait = nil;
 };
 
 struct MetalActivations {
@@ -464,11 +473,15 @@ struct MetalActivations {
   id<MTLBuffer> streams_a = nil;       // [B_max, 4, H] FP32
   id<MTLBuffer> streams_b = nil;       // [B_max, 4, H] FP32
   id<MTLBuffer> cur_pre = nil;         // [B_max, 4] FP32
-  id<MTLBuffer> hc_mix = nil;          // [B_max, 24] FP32
+  id<MTLBuffer> hc_mix = nil;
+  id<MTLBuffer> mhc_inv_rms = nil;      // [B_max] FP32
+  id<MTLBuffer> mhc_fn_partials = nil;  // [B_max * 24 * 4] FP32          // [B_max, 24] FP32
 
   // Attention intermediates
   id<MTLBuffer> x_norm = nil;          // [B_max, H] FP32
+  id<MTLBuffer> x_f16 = nil;           // [B_max, max(H, local_heads*D)] FP16
   id<MTLBuffer> q_a = nil;             // [B_max, q_lora_rank] FP32
+  id<MTLBuffer> q_a_f16 = nil;         // [B_max, q_lora_rank] FP16
   id<MTLBuffer> q_all = nil;           // [B_max, local_heads, D] FP32
   id<MTLBuffer> kv_new = nil;          // [B_max, D] FP32
   id<MTLBuffer> mla_part_out = nil;    // [B_max * local_heads, SPLIT_K, D] FP32
@@ -539,10 +552,11 @@ struct MetalActivations {
   id<MTLBuffer> dspark_prev_tokens = nil;                // [8] int32
   std::array<id<MTLBuffer>, 3> dspark_kv_rings{};        // [max_slots, 128, D] FP32
 
-  // Persistent coherent(device) UMA probe buffers
+  // Persistent coherent(device) UMA probe & RDMA mailbox buffers
   id<MTLBuffer> probe_barrier = nil;
   id<MTLBuffer> probe_mbox = nil;
   id<MTLBuffer> probe_ping_pong = nil;
+  id<MTLBuffer> uma_mbox = nil;  // [2] uint32: [0]=gpu_sig, [1]=cpu_ack
 };
 
 struct MetalStepOutput {
@@ -560,8 +574,13 @@ struct dsv41_engine {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> library = nil;
-  id<MTLSharedEvent> shared_event = nil;
-  uint64_t event_val = 0;
+  id<MTLSharedEvent> gpu_event = nil;
+  id<MTLSharedEvent> cpu_event = nil;
+  uint64_t gpu_event_val = 0;
+  uint64_t cpu_event_val = 0;
+  uint32_t uma_sig_val = 0;
+  uint32_t uma_wait_val = 0;
+  bool use_uma_sync = true;
 
   MetalPipelines pipes{};
   dsv41::MetalModelWeights weights{};
@@ -723,6 +742,172 @@ void gather_engram_host_pread(
   }
 }
 
+// Zero-GPU-wired CPU-RAM sharded Engram gather -> BF16 (~2 us + ~19 us RDMA!)
+void gather_engram_cpu_sharded_bf16(
+    const dsv41::MetalEngramWeights& ew,
+    const int64_t* hash_ids,
+    uint32_t S,
+    uint32_t cols,
+    uint16_t* dst_bf16) {
+  constexpr uint32_t HD = dsv41::kEngramHeadDim;  // 256
+  constexpr uint32_t SC = HD / 32u;               // 8
+  std::memset(dst_bf16, 0, size_t(S) * cols * HD * sizeof(uint16_t));
+  const uint64_t r0 = ew.local_row_start;
+  const uint64_t r1 = r0 + ew.local_row_count;
+  const uint8_t* wq = ew.cpu_w_q.data();
+  const uint8_t* ws = ew.cpu_w_s.data();
+  for (uint32_t s = 0; s < S; ++s) {
+    for (uint32_t c = 0; c < cols; ++c) {
+      const int64_t gid = hash_ids[size_t(s) * cols + c];
+      if (gid < 0) continue;
+      const uint64_t ug = static_cast<uint64_t>(gid);
+      if (ug < r0 || ug >= r1) continue;
+      const size_t loc = static_cast<size_t>(ug - r0);
+      const uint8_t* qr = wq + loc * HD;
+      const uint8_t* sr = ws + loc * SC;
+      uint16_t* out = dst_bf16 + (size_t(s) * cols + c) * HD;
+      for (uint32_t b = 0; b < SC; ++b) {
+        const float sc = dsv41::quant::ue8m0_to_f32(sr[b]);
+        const uint32_t base_d = b << 5;
+        for (uint32_t j = 0; j < 32u; ++j) {
+          out[base_d + j] = dsv41::quant::f32_to_bf16(dsv41::quant::fp8_e4m3_to_f32(qr[base_d + j]) * sc);
+        }
+      }
+    }
+  }
+}
+
+inline void gpu_barrier(id<MTLComputeCommandEncoder> enc) {
+  [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+inline id<MTLComputeCommandEncoder> new_conc_enc(id<MTLCommandBuffer> cb) {
+  return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+}
+
+inline void reset_uma_mbox(dsv41_engine* eng) noexcept {
+  auto* mbox = reinterpret_cast<std::atomic<uint32_t>*>([eng->acts.uma_mbox contents]);
+  mbox[0].store(0u, std::memory_order_seq_cst);
+  mbox[1].store(0u, std::memory_order_seq_cst);
+  eng->uma_sig_val = 0u;
+  eng->uma_wait_val = 0u;
+}
+
+inline void encode_rdma_signal_only(
+    dsv41_engine* eng,
+    id<MTLCommandBuffer> cb,
+    id<MTLComputeCommandEncoder> __strong& enc,
+    bool use_uma,
+    uint64_t& out_sig) {
+  if (use_uma) {
+    gpu_barrier(enc);
+    const uint32_t v = ++eng->uma_sig_val;
+    out_sig = v;
+    [enc setComputePipelineState:eng->pipes.uma_signal_only];
+    [enc setBuffer:eng->acts.uma_mbox offset:0 atIndex:0];
+    [enc setBytes:&v length:sizeof(v) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    gpu_barrier(enc);
+  } else {
+    [enc endEncoding];
+    out_sig = ++eng->gpu_event_val;
+    [cb encodeSignalEvent:eng->gpu_event value:out_sig];
+    enc = new_conc_enc(cb);
+  }
+}
+
+inline void encode_rdma_signal_and_wait(
+    dsv41_engine* eng,
+    id<MTLCommandBuffer> cb,
+    id<MTLComputeCommandEncoder> __strong& enc,
+    bool use_uma,
+    uint64_t& out_sig,
+    uint64_t& out_wait) {
+  if (use_uma) {
+    gpu_barrier(enc);
+    const uint32_t sv = ++eng->uma_sig_val;
+    const uint32_t wv = ++eng->uma_wait_val;
+    out_sig = sv;
+    out_wait = wv;
+    [enc setComputePipelineState:eng->pipes.uma_signal_and_wait];
+    [enc setBuffer:eng->acts.uma_mbox offset:0 atIndex:0];
+    [enc setBytes:&sv length:sizeof(sv) atIndex:1];
+    [enc setBytes:&wv length:sizeof(wv) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    gpu_barrier(enc);
+  } else {
+    [enc endEncoding];
+    out_sig = ++eng->gpu_event_val;
+    out_wait = ++eng->cpu_event_val;
+    [cb encodeSignalEvent:eng->gpu_event value:out_sig];
+    [cb encodeWaitForEvent:eng->cpu_event value:out_wait];
+    enc = new_conc_enc(cb);
+  }
+}
+
+inline void encode_f32_to_f16(
+    dsv41_engine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> src,
+    id<MTLBuffer> dst,
+    uint32_t count) {
+  const uint32_t n4 = (count + 3u) >> 2;
+  const uint32_t tgs = (n4 + 127u) >> 7;
+  [enc setComputePipelineState:eng->pipes.f32_to_f16_flat];
+  [enc setBuffer:src offset:0 atIndex:0];
+  [enc setBuffer:dst offset:0 atIndex:1];
+  [enc setBytes:&count length:sizeof(count) atIndex:2];
+  [enc dispatchThreadgroups:MTLSizeMake(std::max<uint32_t>(tgs, 1u), 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+inline void encode_mhc_collapse(
+    dsv41_engine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> cur_streams,
+    id<MTLBuffer> fn_w_bf16,
+    id<MTLBuffer> hc_base,
+    id<MTLBuffer> hc_scale,
+    id<MTLBuffer> norm_w,
+    const KernelRunArgsHost& args) {
+  const uint32_t S = args.num_rows;
+  const uint32_t out_dim = 2u * args.hc_mult + args.hc_mult * args.hc_mult;
+  // 1A || 1B CONCURRENT: Collapsed RMSNorm + Split-K BF16 fn_w projection both read cur_streams!
+  [enc setComputePipelineState:eng->pipes.mhc_collapse_rms_and_flat_rms];
+  [enc setBuffer:cur_streams offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
+  [enc setBuffer:norm_w offset:0 atIndex:2];
+  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:3];
+  [enc setBuffer:eng->acts.mhc_inv_rms offset:0 atIndex:4];
+  [enc setBytes:&args length:sizeof(args) atIndex:5];
+  [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+  [enc setComputePipelineState:eng->pipes.mhc_fn_proj_bf16_splitk];
+  [enc setBuffer:cur_streams offset:0 atIndex:0];
+  [enc setBuffer:fn_w_bf16 offset:0 atIndex:1];
+  [enc setBuffer:eng->acts.mhc_fn_partials offset:0 atIndex:2];
+  [enc setBytes:&args length:sizeof(args) atIndex:3];
+  [enc dispatchThreadgroups:MTLSizeMake(out_dim, 4u, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+  gpu_barrier(enc);
+
+  // 1C || f32_to_f16(x_norm -> x_f16) CONCURRENT!
+  [enc setComputePipelineState:eng->pipes.mhc_sinkhorn_finalize];
+  [enc setBuffer:eng->acts.mhc_fn_partials offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.mhc_inv_rms offset:0 atIndex:1];
+  [enc setBuffer:hc_base offset:0 atIndex:2];
+  [enc setBuffer:hc_scale offset:0 atIndex:3];
+  [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:4];
+  [enc setBytes:&args length:sizeof(args) atIndex:5];
+  [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+  encode_f32_to_f16(eng, enc, eng->acts.x_norm, eng->acts.x_f16, S * args.hidden_size);
+  gpu_barrier(enc);
+}
+
 struct PendingRdmaOp {
   uint8_t kind = 0;  // 0 = dual-slice H/2 BF16 all_sum; 1 = Engram [S, 6144] BF16 all_sum
   uint8_t engram_idx = 0;
@@ -738,11 +923,12 @@ void encode_moe_sublayer(
     id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> __strong& enc,
     const dsv41::MetalLayerWeights& lw,
-    id<MTLBuffer>& cur_streams,
-    id<MTLBuffer>& nxt_streams,
+    id<MTLBuffer> __strong& cur_streams,
+    id<MTLBuffer> __strong& nxt_streams,
     const KernelRunArgsHost& args,
     bool need_rdma,
     bool dual_slice,
+    bool use_uma,
     std::vector<PendingRdmaOp>& rdma_ops) {
   const uint32_t S = args.num_rows;
   const uint32_t H = args.hidden_size;
@@ -750,30 +936,32 @@ void encode_moe_sublayer(
   const uint32_t I_loc = args.local_inter_size;
   const uint32_t split_dim = H_half;
 
-  // KERNEL 1: mHC FFN Collapse + RMSNorm
-  [enc setComputePipelineState:eng->pipes.mhc_collapse_and_norm];
-  [enc setBuffer:cur_streams offset:0 atIndex:0];
-  [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
-  [enc setBuffer:lw.hc_ffn_fn offset:0 atIndex:2];
-  [enc setBuffer:lw.hc_ffn_base offset:0 atIndex:3];
-  [enc setBuffer:lw.hc_ffn_scale offset:0 atIndex:4];
-  [enc setBuffer:lw.ffn_norm offset:0 atIndex:5];
-  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:6];
-  [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:7];
-  [enc setBytes:&args length:sizeof(args) atIndex:8];
-  [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  // KERNEL 1A+1B+1C: 96-TG BF16 mHC FFN Collapse + RMSNorm
+  encode_mhc_collapse(eng, enc, cur_streams, lw.hc_ffn_fn, lw.hc_ffn_base, lw.hc_ffn_scale, lw.ffn_norm, args);
 
-  // KERNEL 9A + 9B: Exact FP32 MoE Router + Top-K + Batch Expert Deduplication
+  // KERNEL 9A || 11A CONCURRENT: BF16 MoE Router (2x less DRAM!) || Shared MXFP8 Gate+Up!
   const float gate_temp = eng->cfg.gate_temp;
-  [enc setComputePipelineState:eng->pipes.moe_router_score_f32];
-  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-  [enc setBuffer:lw.router_f32 offset:0 atIndex:1];
+  [enc setComputePipelineState:eng->pipes.moe_router_score_bf16];
+  [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
+  [enc setBuffer:lw.router_bf16 offset:0 atIndex:1];
   [enc setBuffer:eng->acts.router_scores offset:0 atIndex:2];
   [enc setBytes:&gate_temp length:sizeof(gate_temp) atIndex:3];
   [enc setBytes:&args length:sizeof(args) atIndex:4];
-  [enc dispatchThreadgroups:MTLSizeMake((args.n_routed_experts + 3u) / 4u, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  [enc dispatchThreadgroups:MTLSizeMake((args.n_routed_experts + 1u) / 2u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+  [enc setComputePipelineState:eng->pipes.moe_shared_mxfp8_gate_up_2d];
+  [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
+  [enc setBuffer:lw.sh_w1_q offset:0 atIndex:1];
+  [enc setBuffer:lw.sh_w1_s offset:0 atIndex:2];
+  [enc setBuffer:lw.sh_w3_q offset:0 atIndex:3];
+  [enc setBuffer:lw.sh_w3_s offset:0 atIndex:4];
+  [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
+  [enc setBytes:&args length:sizeof(args) atIndex:6];
+  [enc dispatchThreadgroups:MTLSizeMake((I_loc + 1u) / 2u, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+  gpu_barrier(enc);
 
   [enc setComputePipelineState:eng->pipes.moe_router_topk_dedup];
   [enc setBuffer:eng->acts.router_scores offset:0 atIndex:0];
@@ -784,11 +972,13 @@ void encode_moe_sublayer(
   [enc setBuffer:eng->acts.dispatch_down offset:0 atIndex:5];
   [enc setBytes:&args length:sizeof(args) atIndex:6];
   [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-  // KERNEL 10A + 11A: Indirect Deduplicated Routed MXFP4 Gate+Up + Shared MXFP8 Gate+Up
+  gpu_barrier(enc);
+
+  // KERNEL 10A: Zero-spill 64-thread Indirect Deduplicated Routed MXFP4 Gate+Up
   [enc setComputePipelineState:eng->pipes.moe_routed_mxfp4_gate_up_2d];
-  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+  [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
   [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
   [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
   [enc setBuffer:lw.exp_w1_q offset:0 atIndex:3];
@@ -799,20 +989,11 @@ void encode_moe_sublayer(
   [enc setBytes:&args length:sizeof(args) atIndex:8];
   [enc dispatchThreadgroupsWithIndirectBuffer:eng->acts.dispatch_gate_up
                          indirectBufferOffset:0
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-  [enc setComputePipelineState:eng->pipes.moe_shared_mxfp8_gate_up_2d];
-  [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-  [enc setBuffer:lw.sh_w1_q offset:0 atIndex:1];
-  [enc setBuffer:lw.sh_w1_s offset:0 atIndex:2];
-  [enc setBuffer:lw.sh_w3_q offset:0 atIndex:3];
-  [enc setBuffer:lw.sh_w3_s offset:0 atIndex:4];
-  [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
-  [enc setBytes:&args length:sizeof(args) atIndex:6];
-  [enc dispatchThreadgroups:MTLSizeMake((I_loc + 3u) / 4u, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  gpu_barrier(enc);
 
-  // KERNEL 10B+11B FUSED: Atomic-Free Routed + Shared Down -> Dual-Slice BF16 + Overlapped RDMA!
+  // KERNEL 10B+11B FUSED: 16-lane/row (64 thr/TG) Routed + Shared Down -> Dual-Slice BF16 + Overlapped RDMA!
   id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
   id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
 
@@ -831,15 +1012,12 @@ void encode_moe_sublayer(
   [enc setBuffer:dst_s0 offset:0 atIndex:8];
   [enc setBytes:&args_s0 length:sizeof(args_s0) atIndex:9];
   [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
   PendingRdmaOp op{};
   op.kind = 0;
   if (dual_slice) {
-    [enc endEncoding];
-    op.sig_s0 = ++eng->event_val;
-    [cb encodeSignalEvent:eng->shared_event value:op.sig_s0];
-    enc = [cb computeCommandEncoder];
+    encode_rdma_signal_only(eng, cb, enc, use_uma, op.sig_s0);
   }
 
   KernelRunArgsHost args_s1 = args;
@@ -857,17 +1035,13 @@ void encode_moe_sublayer(
   [enc setBuffer:dst_s1 offset:0 atIndex:8];
   [enc setBytes:&args_s1 length:sizeof(args_s1) atIndex:9];
   [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
   if (need_rdma) {
-    [enc endEncoding];
-    op.sig_s1 = ++eng->event_val;
-    op.wait_s0 = ++eng->event_val;
-    op.wait_s1 = ++eng->event_val;
-    [cb encodeSignalEvent:eng->shared_event value:op.sig_s1];
-    [cb encodeWaitForEvent:eng->shared_event value:op.wait_s1];
+    encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
     rdma_ops.push_back(op);
-    enc = [cb computeCommandEncoder];
+  } else {
+    gpu_barrier(enc);
   }
 
   // KERNEL 2B: Dual-Slice Zero-Copy mHC FFN Expand
@@ -882,50 +1056,104 @@ void encode_moe_sublayer(
   [enc setBytes:&args length:sizeof(args) atIndex:7];
   [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  gpu_barrier(enc);
   std::swap(cur_streams, nxt_streams);
 }
+
+struct DrainProfile {
+  double wait_engram_ms = 0.0;
+  double wait_attn_s0_ms = 0.0;
+  double wait_attn_s1_ms = 0.0;
+  double wait_moe_s0_ms = 0.0;
+  double wait_moe_s1_ms = 0.0;
+  double rdma_engram_ms = 0.0;
+  double rdma_s0_ms = 0.0;
+  double rdma_s1_ms = 0.0;
+};
 
 void drain_rdma_ops(
     dsv41_engine* eng,
     const std::vector<PendingRdmaOp>& rdma_ops,
     uint32_t S,
     bool dual_slice,
-    double& rdma_ms_accum) {
+    bool use_uma,
+    double& rdma_ms_accum,
+    DrainProfile* prof = nullptr) {
   const uint32_t H_half = eng->cfg.hidden_size / 2u;
   const size_t half_elems = size_t(S) * H_half;
   auto* send_s0 = static_cast<uint16_t*>([eng->acts.rdma_send_s0 contents]);
   auto* recv_s0 = static_cast<uint16_t*>([eng->acts.rdma_recv_s0 contents]);
   auto* send_s1 = static_cast<uint16_t*>([eng->acts.rdma_send_s1 contents]);
   auto* recv_s1 = static_cast<uint16_t*>([eng->acts.rdma_recv_s1 contents]);
+  auto* mbox = reinterpret_cast<std::atomic<uint32_t>*>([eng->acts.uma_mbox contents]);
 
+  auto wait_gpu = [&](uint64_t target) noexcept {
+    if (use_uma) {
+      const uint32_t t32 = static_cast<uint32_t>(target);
+      while (mbox[0].load(std::memory_order_acquire) < t32) {
+        cpu_spin_pause();
+      }
+    } else {
+      spin_wait_event(eng->gpu_event, target);
+    }
+  };
+  auto ack_gpu = [&](uint64_t val) noexcept {
+    if (use_uma) {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      mbox[1].store(static_cast<uint32_t>(val), std::memory_order_release);
+    } else {
+      [eng->cpu_event setSignaledValue:val];
+    }
+  };
+
+  uint32_t sub_idx = 0;
   for (const auto& op : rdma_ops) {
     if (op.kind == 1) {
-      spin_wait_event(eng->shared_event, op.sig_s1);
+      const auto tw0 = std::chrono::steady_clock::now();
+      wait_gpu(op.sig_s1);
+      if (prof) prof->wait_engram_ms += elapsed_ms(tw0);
       const auto tr0 = std::chrono::steady_clock::now();
       auto* esend = static_cast<uint16_t*>([eng->acts.engram_gather_bf16[op.engram_idx] contents]);
       auto* erecv = static_cast<uint16_t*>([eng->acts.engram_gather_sum_bf16[op.engram_idx] contents]);
       eng->transport->all_sum(esend, erecv, size_t(S) * dsv41::kEngramRowDim, dsv41::rdma::DType::BF16);
-      rdma_ms_accum += elapsed_ms(tr0);
-      [eng->shared_event setSignaledValue:op.wait_s1];
+      const double dt = elapsed_ms(tr0);
+      rdma_ms_accum += dt;
+      if (prof) prof->rdma_engram_ms += dt;
+      ack_gpu(op.wait_s1);
     } else if (dual_slice && op.sig_s0 > 0) {
-      spin_wait_event(eng->shared_event, op.sig_s0);
+      const bool is_moe = (sub_idx & 1u) != 0u;
+      const auto tw0 = std::chrono::steady_clock::now();
+      wait_gpu(op.sig_s0);
+      if (prof) (is_moe ? prof->wait_moe_s0_ms : prof->wait_attn_s0_ms) += elapsed_ms(tw0);
       const auto tr0 = std::chrono::steady_clock::now();
       eng->transport->all_sum(send_s0, recv_s0, half_elems, dsv41::rdma::DType::BF16);
-      rdma_ms_accum += elapsed_ms(tr0);
-      [eng->shared_event setSignaledValue:op.wait_s0];
+      const double dt0 = elapsed_ms(tr0);
+      rdma_ms_accum += dt0;
+      if (prof) prof->rdma_s0_ms += dt0;
 
-      spin_wait_event(eng->shared_event, op.sig_s1);
+      const auto tw1 = std::chrono::steady_clock::now();
+      wait_gpu(op.sig_s1);
+      if (prof) (is_moe ? prof->wait_moe_s1_ms : prof->wait_attn_s1_ms) += elapsed_ms(tw1);
       const auto tr1 = std::chrono::steady_clock::now();
       eng->transport->all_sum(send_s1, recv_s1, half_elems, dsv41::rdma::DType::BF16);
-      rdma_ms_accum += elapsed_ms(tr1);
-      [eng->shared_event setSignaledValue:op.wait_s1];
+      const double dt1 = elapsed_ms(tr1);
+      rdma_ms_accum += dt1;
+      if (prof) prof->rdma_s1_ms += dt1;
+      ack_gpu(op.wait_s1);
+      ++sub_idx;
     } else {
-      spin_wait_event(eng->shared_event, op.sig_s1);
+      const bool is_moe = (sub_idx & 1u) != 0u;
+      const auto tw0 = std::chrono::steady_clock::now();
+      wait_gpu(op.sig_s1);
+      if (prof) (is_moe ? prof->wait_moe_s0_ms : prof->wait_attn_s0_ms) += elapsed_ms(tw0);
       const auto tr0 = std::chrono::steady_clock::now();
       eng->transport->all_sum(send_s0, recv_s0, half_elems, dsv41::rdma::DType::BF16);
       eng->transport->all_sum(send_s1, recv_s1, half_elems, dsv41::rdma::DType::BF16);
-      rdma_ms_accum += elapsed_ms(tr0);
-      [eng->shared_event setSignaledValue:op.wait_s1];
+      const double dt0 = elapsed_ms(tr0);
+      rdma_ms_accum += dt0;
+      if (prof) prof->rdma_s0_ms += dt0;
+      ack_gpu(op.wait_s1);
+      ++sub_idx;
     }
   }
 }
@@ -1017,6 +1245,8 @@ MetalStepOutput run_metal_forward_batched(
     }
   }
 
+  static const bool kProfile = (std::getenv("DSV41_PROFILE") && std::strcmp(std::getenv("DSV41_PROFILE"), "1") == 0);
+  const auto t_eng0 = std::chrono::steady_clock::now();
   // Compute exact Engram hash IDs (and host pread on single-Mac TP=1!) BEFORE encoding CB
   const bool engram_active[2] = {
       eng->weights.engrams[0].present && eng->engram_hasher.ready,
@@ -1032,7 +1262,21 @@ MetalStepOutput run_metal_forward_batched(
           ei, eng->slots[sid].token_history, seq_positions[i], tokens[i],
           hids + size_t(i) * cols);
     }
-    if (eng->weights.engrams[ei].gpu_sharded) {
+    if (eng->weights.engrams[ei].cpu_sharded) {
+      auto* esend = static_cast<uint16_t*>([eng->acts.engram_gather_bf16[ei] contents]);
+      auto* erecv = static_cast<uint16_t*>([eng->acts.engram_gather_sum_bf16[ei] contents]);
+      gather_engram_cpu_sharded_bf16(eng->weights.engrams[ei], hids, S, cols, esend);
+      const size_t n_elems = size_t(S) * dsv41::kEngramRowDim;
+      const uint16_t* src_bf16 = esend;
+      if (eng->plan.world_size > 1u && eng->transport) {
+        eng->transport->all_sum(esend, erecv, n_elems, dsv41::rdma::DType::BF16);
+        src_bf16 = erecv;
+      }
+      auto* dst_f32 = static_cast<float*>([eng->acts.engram_gather_f32[ei] contents]);
+      for (size_t k = 0; k < n_elems; ++k) {
+        dst_f32[k] = dsv41::quant::bf16_to_f32(src_bf16[k]);
+      }
+    } else if (eng->weights.engrams[ei].gpu_sharded) {
       std::memset([eng->acts.engram_gather_bf16[ei] contents], 0,
                   size_t(S) * dsv41::kEngramRowDim * sizeof(uint16_t));
     } else {
@@ -1042,21 +1286,10 @@ MetalStepOutput run_metal_forward_batched(
     }
   }
 
-  // Pre-build closed compressor pair descriptors for KV source 0 (ratio=1) and 1..3 (ratio=2)
+  // Pre-build closed compressor pair descriptors for KV sources 0..2 (L2/L8/L14, ratio=2) and 3 (L20, ratio=1)
   std::array<uint32_t, 4> num_comp_pairs{};
   {
-    // KV source 0 (L2, ratio=1): every row writes csa_kv[slot, seq_pos]
-    auto* d0 = static_cast<CompPairDescHost*>([eng->acts.comp_pair_descs[0] contents]);
-    for (uint32_t i = 0; i < S; ++i) {
-      d0[i].slot_id = slot_ids[i] & 7u;
-      d0[i].csa_write_pos = seq_positions[i];
-      d0[i].ratio = 1u;
-      d0[i].src_row0 = i;
-      d0[i].src_row1 = i;
-    }
-    num_comp_pairs[0] = S;
-
-    // KV sources 1..3 (L8, L14, L20, ratio=2): any odd seq_pos = 2k+1 closes pair k!
+    // KV sources 0..2 (L2, L8, L14, ratio=2): any odd seq_pos = 2k+1 closes pair k!
     // Map (slot, pos) -> row index within this batch for same-batch pairs (prefill / spec verify)
     std::vector<CompPairDescHost> pairs_r2;
     pairs_r2.reserve(S);
@@ -1079,13 +1312,24 @@ MetalStepOutput run_metal_forward_batched(
       pd.src_row1 = i;
       pairs_r2.push_back(pd);
     }
-    for (uint32_t kvs = 1u; kvs < 4u; ++kvs) {
+    for (uint32_t kvs = 0u; kvs < 3u; ++kvs) {
       num_comp_pairs[kvs] = static_cast<uint32_t>(pairs_r2.size());
       if (!pairs_r2.empty()) {
         std::memcpy([eng->acts.comp_pair_descs[kvs] contents],
                     pairs_r2.data(), pairs_r2.size() * sizeof(CompPairDescHost));
       }
     }
+
+    // KV source 3 (L20, ratio=1): every row writes csa_kv[slot, seq_pos]
+    auto* d3 = static_cast<CompPairDescHost*>([eng->acts.comp_pair_descs[3] contents]);
+    for (uint32_t i = 0; i < S; ++i) {
+      d3[i].slot_id = slot_ids[i] & 7u;
+      d3[i].csa_write_pos = seq_positions[i];
+      d3[i].ratio = 1u;
+      d3[i].src_row0 = i;
+      d3[i].src_row1 = i;
+    }
+    num_comp_pairs[3] = S;
   }
 
   // Populate BatchRowMetaHost (csa_len is upper-bounded per row by (seq_pos+1)/ratio inside kernels!)
@@ -1104,12 +1348,19 @@ MetalStepOutput run_metal_forward_batched(
     meta[i]._pad = 0;
   }
 
+  const double engram_cpu_ms = elapsed_ms(t_eng0);
   double rdma_ms_accum = 0.0;
+  double encode_ms = 0.0;
+  double tail_gpu_ms = 0.0;
+  DrainProfile dprof{};
   const uint32_t split_dim = H_half;
+  const bool use_uma = need_rdma && eng->use_uma_sync && (S <= 16u);
+  if (use_uma) reset_uma_mbox(eng);
 
   @autoreleasepool {
+    const auto t_enc0 = std::chrono::steady_clock::now();
     id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = new_conc_enc(cb);
 
     // KERNEL 0: Embed + 4-Stream mHC init + cur_pre=[1, 0, 0, 0] (flags bit 6 = 0)
     {
@@ -1122,6 +1373,7 @@ MetalStepOutput run_metal_forward_batched(
       [enc setBytes:&args0 length:sizeof(args0) atIndex:4];
       [enc dispatchThreadgroups:MTLSizeMake(S * 32u, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      gpu_barrier(enc);
     }
 
     std::vector<PendingRdmaOp> rdma_ops;
@@ -1183,16 +1435,13 @@ MetalStepOutput run_metal_forward_batched(
           }
 
           if (need_rdma) {
-            [enc endEncoding];
             PendingRdmaOp eop{};
             eop.kind = 1;
             eop.engram_idx = static_cast<uint8_t>(e_idx);
-            eop.sig_s1 = ++eng->event_val;
-            eop.wait_s1 = ++eng->event_val;
-            [cb encodeSignalEvent:eng->shared_event value:eop.sig_s1];
-            [cb encodeWaitForEvent:eng->shared_event value:eop.wait_s1];
+            encode_rdma_signal_and_wait(eng, cb, enc, use_uma, eop.sig_s1, eop.wait_s1);
             rdma_ops.push_back(eop);
-            enc = [cb computeCommandEncoder];
+          } else {
+            gpu_barrier(enc);
           }
 
           id<MTLBuffer> bf16_src = need_rdma ? eng->acts.engram_gather_sum_bf16[e_idx]
@@ -1204,6 +1453,7 @@ MetalStepOutput run_metal_forward_batched(
           [enc setBytes:&total_elems length:sizeof(total_elems) atIndex:2];
           [enc dispatchThreads:MTLSizeMake(total_elems, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          gpu_barrier(enc);
         }
 
         // wkv MXFP8 GEMM: [S, 6144] -> [S, 25600] FP32 ([0..3]=K, [4]=V)
@@ -1218,6 +1468,7 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBytes:&d_ew length:sizeof(d_ew) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake((engram_m + 3u) / 4u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gpu_barrier(enc);
 
         // Exact signed-sqrt Engram gate & in-place fusion into cur_streams!
         [enc setComputePipelineState:eng->pipes.engram_gate_and_fuse];
@@ -1228,37 +1479,40 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBytes:&args length:sizeof(args) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(S * cfg.hc_mult, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        gpu_barrier(enc);
       }
 
       // ==== ATTENTION SUBLAYER ====
       // KERNEL 1: mHC Collapse + Dynamic Sinkhorn + Attention RMSNorm
       {
-        [enc setComputePipelineState:eng->pipes.mhc_collapse_and_norm];
-        [enc setBuffer:cur_streams offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
-        [enc setBuffer:lw.hc_attn_fn offset:0 atIndex:2];
-        [enc setBuffer:lw.hc_attn_base offset:0 atIndex:3];
-        [enc setBuffer:lw.hc_attn_scale offset:0 atIndex:4];
-        [enc setBuffer:lw.attn_norm offset:0 atIndex:5];
-        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:6];
-        [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:7];
-        [enc setBytes:&args length:sizeof(args) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        encode_mhc_collapse(eng, enc, cur_streams, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, lw.attn_norm, args);
       }
 
-      // KERNEL 3: wq_a -> KERNEL 4A: q_norm -> KERNEL 3: wq_b + wkv
+      // KERNEL 3: (wq_a || wkv CONCURRENT, mxfp8_gemm_f16x) -> q_norm -> q_a_f16 -> wq_b (mxfp8_gemm_f16x)
       {
         GemmDimsHost d_qa{S, cfg.q_lora_rank, H, cfg.q_lora_rank, 0, 0, 0, 0};
-        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+        [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
         [enc setBuffer:lw.wq_a_q offset:0 atIndex:1];
         [enc setBuffer:lw.wq_a_s offset:0 atIndex:2];
         [enc setBuffer:eng->acts.q_a offset:0 atIndex:3];
         [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
         [enc setBytes:&d_qa length:sizeof(d_qa) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((cfg.q_lora_rank + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((cfg.q_lora_rank + 1u) / 2u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        GemmDimsHost d_kv{S, D, H, D, 0, 0, 0, 0};
+        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+        [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
+        [enc setBuffer:lw.wkv_q offset:0 atIndex:1];
+        [enc setBuffer:lw.wkv_s offset:0 atIndex:2];
+        [enc setBuffer:eng->acts.kv_new offset:0 atIndex:3];
+        [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+        [enc setBytes:&d_kv length:sizeof(d_kv) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 1u) / 2u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        gpu_barrier(enc);
 
         const uint32_t qdim = cfg.q_lora_rank;
         const float eps = cfg.rms_norm_eps;
@@ -1272,28 +1526,23 @@ MetalStepOutput run_metal_forward_batched(
         [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        gpu_barrier(enc);
+        encode_f32_to_f16(eng, enc, eng->acts.q_a, eng->acts.q_a_f16, S * cfg.q_lora_rank);
+        gpu_barrier(enc);
+
         const uint32_t q_loc = plan.head_count * D;
         GemmDimsHost d_qb{S, q_loc, cfg.q_lora_rank, q_loc, 0, 0, 0, 0};
-        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-        [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
+        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+        [enc setBuffer:eng->acts.q_a_f16 offset:0 atIndex:0];
         [enc setBuffer:lw.wq_b_q offset:0 atIndex:1];
         [enc setBuffer:lw.wq_b_s offset:0 atIndex:2];
         [enc setBuffer:eng->acts.q_all offset:0 atIndex:3];
         [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
         [enc setBytes:&d_qb length:sizeof(d_qb) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((q_loc + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((q_loc + 1u) / 2u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-        GemmDimsHost d_kv{S, D, H, D, 0, 0, 0, 0};
-        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-        [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-        [enc setBuffer:lw.wkv_q offset:0 atIndex:1];
-        [enc setBuffer:lw.wkv_s offset:0 atIndex:2];
-        [enc setBuffer:eng->acts.kv_new offset:0 atIndex:3];
-        [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
-        [enc setBytes:&d_kv length:sizeof(d_kv) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gpu_barrier(enc);
       }
 
       // KERNEL 4B: Fused Q RoPE + Window KV Norm/RoPE/Exact-FP8/Ring-256 Append
@@ -1309,6 +1558,7 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBytes:&args length:sizeof(args) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(S * (plan.head_count + 1u), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gpu_barrier(enc);
       }
 
       // ==== KV COMPRESSOR (Layers 2, 8, 14, 20) ====
@@ -1336,6 +1586,8 @@ MetalStepOutput run_metal_forward_batched(
           [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+          gpu_barrier(enc);
+
           // Pass 1: Save all pos%2==0 rows into pending ring buffer
           [enc setComputePipelineState:eng->pipes.comp_save_pending];
           [enc setBuffer:eng->acts.comp_raw_kv offset:0 atIndex:0];
@@ -1346,6 +1598,8 @@ MetalStepOutput run_metal_forward_batched(
           [enc setBytes:&args length:sizeof(args) atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          gpu_barrier(enc);
 
           if (np > 0u) {
             // Pass 2: Assemble all closed ratio=2 pairs (k0, k1) & (g0, g1)
@@ -1361,9 +1615,12 @@ MetalStepOutput run_metal_forward_batched(
             [enc setBytes:&args length:sizeof(args) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(np, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            gpu_barrier(enc);
           }
           kv_pair_in = eng->acts.comp_kv_pair;
           gate_pair_in = eng->acts.comp_gate_pair;
+        } else {
+          gpu_barrier(enc);
         }
 
         if (np > 0u) {
@@ -1381,6 +1638,7 @@ MetalStepOutput run_metal_forward_batched(
           [enc setBytes:&args length:sizeof(args) atIndex:9];
           [enc dispatchThreadgroups:MTLSizeMake(np, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          gpu_barrier(enc);
 
           // Indexer K projection + k_norm + YaRN RoPE + exact fake_quant_fp4(32) -> csa_idx_k_pools[kvs]!
           if (lw.idx_wk_f32 != nil && lw.idx_k_norm != nil) {
@@ -1392,6 +1650,7 @@ MetalStepOutput run_metal_forward_batched(
             [enc setBytes:&d_ik length:sizeof(d_ik) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((cfg.index_head_dim + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            gpu_barrier(enc);
 
             [enc setComputePipelineState:eng->pipes.indexer_k_norm_rope_fp4];
             [enc setBuffer:eng->acts.comp_idx_k_raw offset:0 atIndex:0];
@@ -1404,6 +1663,7 @@ MetalStepOutput run_metal_forward_batched(
             [enc setBytes:&args length:sizeof(args) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(np, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            gpu_barrier(enc);
           }
         }
       }
@@ -1422,23 +1682,15 @@ MetalStepOutput run_metal_forward_batched(
 
         if (max_valid_csa > cfg.index_topk) {
           GemmDimsHost d_iq{S, idx_dim, cfg.q_lora_rank, idx_dim, 0, 0, 0, 0};
-          [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-          [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
+          [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+          [enc setBuffer:eng->acts.q_a_f16 offset:0 atIndex:0];
           [enc setBuffer:lw.idx_wqb_q offset:0 atIndex:1];
           [enc setBuffer:lw.idx_wqb_s offset:0 atIndex:2];
           [enc setBuffer:eng->acts.idx_q offset:0 atIndex:3];
           [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
           [enc setBytes:&d_iq length:sizeof(d_iq) atIndex:5];
-          [enc dispatchThreadgroups:MTLSizeMake((idx_dim + 3u) / 4u, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-          [enc setComputePipelineState:eng->pipes.indexer_q_rope_fp4];
-          [enc setBuffer:eng->acts.idx_q offset:0 atIndex:0];
-          [enc setBuffer:inv_freq offset:0 atIndex:1];
-          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:2];
-          [enc setBytes:&args length:sizeof(args) atIndex:3];
-          [enc dispatchThreadgroups:MTLSizeMake(S * cfg.index_n_heads, 1, 1)
-              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [enc dispatchThreadgroups:MTLSizeMake((idx_dim + 1u) / 2u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
           F32GemmDimsHost d_iw{S, cfg.index_n_heads, H, 1.0f};
           [enc setComputePipelineState:eng->pipes.f32_gemm_tiled];
@@ -1448,6 +1700,18 @@ MetalStepOutput run_metal_forward_batched(
           [enc setBytes:&d_iw length:sizeof(d_iw) atIndex:3];
           [enc dispatchThreadgroups:MTLSizeMake((cfg.index_n_heads + 3u) / 4u, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          gpu_barrier(enc);
+
+          [enc setComputePipelineState:eng->pipes.indexer_q_rope_fp4];
+          [enc setBuffer:eng->acts.idx_q offset:0 atIndex:0];
+          [enc setBuffer:inv_freq offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:2];
+          [enc setBytes:&args length:sizeof(args) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(S * cfg.index_n_heads, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          gpu_barrier(enc);
 
           const uint32_t score_blks = (max_csa + 127u) / 128u;
           [enc setComputePipelineState:eng->pipes.indexer_score_csa];
@@ -1460,6 +1724,8 @@ MetalStepOutput run_metal_forward_batched(
           [enc setBytes:&args length:sizeof(args) atIndex:6];
           [enc dispatchThreadgroups:MTLSizeMake(S * score_blks, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+          gpu_barrier(enc);
         }
 
         // Top-512 selection (fast path for valid_csa <= 512 writes [0..valid_csa-1] directly!)
@@ -1471,6 +1737,7 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBytes:&args length:sizeof(args) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        gpu_barrier(enc);
       }
 
       // KERNEL 7A + 7B: Dual-KV Split-K Sparse MLA (SWA 128 + CSA2 top-512) + Inverse RoPE Reduce
@@ -1498,6 +1765,8 @@ MetalStepOutput run_metal_forward_batched(
         [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, eng->split_k, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+        gpu_barrier(enc);
+
         [enc setComputePipelineState:eng->pipes.sparse_mla_splitk_reduce_invrope];
         [enc setBuffer:eng->acts.mla_part_out offset:0 atIndex:0];
         [enc setBuffer:eng->acts.mla_part_ml offset:0 atIndex:1];
@@ -1509,14 +1778,19 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBytes:&args length:sizeof(args) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        gpu_barrier(enc);
       }
 
-      // KERNEL 8: Group-Sparse o_a_proj -> Dual-Slice o_b_proj -> Overlapped TB5 RDMA -> KERNEL 2B: mHC Expand!
+      // KERNEL 8: Group-Sparse o_a_proj (f16x) -> Dual-Slice o_b_proj (f16x) -> Overlapped TB5 RDMA -> mHC Expand!
       {
+        encode_f32_to_f16(eng, enc, eng->acts.attn_out, eng->acts.x_f16, S * plan.head_count * D);
+        gpu_barrier(enc);
+
         const uint32_t ngrp = plan.num_local_groups;
         const uint32_t orank = cfg.o_lora_rank;
-        [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8];
-        [enc setBuffer:eng->acts.attn_out offset:0 atIndex:0];
+        [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8_f16x];
+        [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
         [enc setBuffer:lw.woa_q offset:0 atIndex:1];
         [enc setBuffer:lw.woa_s offset:0 atIndex:2];
         [enc setBuffer:lw.oa_gdesc offset:0 atIndex:3];
@@ -1524,54 +1798,51 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBytes:&ngrp length:sizeof(ngrp) atIndex:5];
         [enc setBytes:&orank length:sizeof(orank) atIndex:6];
         [enc setBytes:&args length:sizeof(args) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake((plan.local_o_rank + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((plan.local_o_rank + 1u) / 2u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        gpu_barrier(enc);
+        encode_f32_to_f16(eng, enc, eng->acts.oa_out, eng->acts.x_f16, S * plan.local_o_rank);
+        gpu_barrier(enc);
 
         const size_t ob_q_half_bytes = size_t(H_half) * plan.local_o_rank;
-        const size_t ob_s_half_bytes = size_t(H_half / 32u) * ((plan.local_o_rank + 31u) / 32u);
+        const size_t ob_s_half_bytes = size_t(H_half) * ((plan.local_o_rank + 31u) / 32u);
 
         id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
         id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
         GemmDimsHost d_ob0{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
-        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-        [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+        [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
         [enc setBuffer:lw.wob_q offset:0 atIndex:1];
         [enc setBuffer:lw.wob_s offset:0 atIndex:2];
         [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
         [enc setBuffer:dst_s0 offset:0 atIndex:4];
         [enc setBytes:&d_ob0 length:sizeof(d_ob0) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
         PendingRdmaOp op{};
         op.kind = 0;
         if (dual_slice) {
-          [enc endEncoding];
-          op.sig_s0 = ++eng->event_val;
-          [cb encodeSignalEvent:eng->shared_event value:op.sig_s0];
-          enc = [cb computeCommandEncoder];
+          encode_rdma_signal_only(eng, cb, enc, use_uma, op.sig_s0);
         }
 
         GemmDimsHost d_ob1{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
-        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-        [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+        [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
         [enc setBuffer:lw.wob_q offset:ob_q_half_bytes atIndex:1];
         [enc setBuffer:lw.wob_s offset:ob_s_half_bytes atIndex:2];
         [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
         [enc setBuffer:dst_s1 offset:0 atIndex:4];
         [enc setBytes:&d_ob1 length:sizeof(d_ob1) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
         if (need_rdma) {
-          [enc endEncoding];
-          op.sig_s1 = ++eng->event_val;
-          op.wait_s0 = ++eng->event_val;
-          op.wait_s1 = ++eng->event_val;
-          [cb encodeSignalEvent:eng->shared_event value:op.sig_s1];
-          [cb encodeWaitForEvent:eng->shared_event value:op.wait_s1];
+          encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
           rdma_ops.push_back(op);
-          enc = [cb computeCommandEncoder];
+        } else {
+          gpu_barrier(enc);
         }
 
         [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
@@ -1585,11 +1856,12 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBytes:&args length:sizeof(args) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gpu_barrier(enc);
         std::swap(cur_streams, nxt_streams);
       }
 
       // ==== MOE + SHARED EXPERT SUBLAYER ====
-      encode_moe_sublayer(eng, cb, enc, lw, cur_streams, nxt_streams, args, need_rdma, dual_slice, rdma_ops);
+      encode_moe_sublayer(eng, cb, enc, lw, cur_streams, nxt_streams, args, need_rdma, dual_slice, use_uma, rdma_ops);
     }
 
     // KERNEL 2C + 13A + 13B: Final Collapse RMSNorm + 128-TG Vocab-Sharded LM Head!
@@ -1604,14 +1876,18 @@ MetalStepOutput run_metal_forward_batched(
       [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+      gpu_barrier(enc);
+
       [enc setComputePipelineState:eng->pipes.lm_head_vocab_tiled_stage1];
       [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
       [enc setBuffer:eng->weights.lm_head_bf16 offset:0 atIndex:1];
       [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:2];
       [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:3];
       [enc setBytes:&args_end length:sizeof(args_end) atIndex:4];
-      [enc dispatchThreadgroups:MTLSizeMake(S * 128u, 1, 1)
+      [enc dispatchThreadgroups:MTLSizeMake(128u, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      gpu_barrier(enc);
 
       [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
       [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
@@ -1632,10 +1908,24 @@ MetalStepOutput run_metal_forward_batched(
     }
 
     [enc endEncoding];
+    encode_ms = elapsed_ms(t_enc0);
     [cb commit];
 
-    drain_rdma_ops(eng, rdma_ops, S, dual_slice, rdma_ms_accum);
+    drain_rdma_ops(eng, rdma_ops, S, dual_slice, use_uma, rdma_ms_accum, kProfile ? &dprof : nullptr);
+    const auto t_tail0 = std::chrono::steady_clock::now();
     [cb waitUntilCompleted];
+    tail_gpu_ms = elapsed_ms(t_tail0);
+    if (kProfile && plan.rank == 0) {
+      static uint32_t prof_cnt = 0;
+      if (++prof_cnt <= 16u || (prof_cnt % 25u) == 0u) {
+        std::fprintf(stderr,
+            "[PROF #%u S=%u] tot=%.2fms | eng_cpu=%.2f enc=%.2f | gpu: attn_s0=%.2f attn_s1=%.2f moe_s0=%.2f moe_s1=%.2f eng=%.2f tail_lm=%.2f | rdma=%.2f (s0=%.2f s1=%.2f eng=%.2f)\n",
+            prof_cnt, S, elapsed_ms(t_step0), engram_cpu_ms, encode_ms,
+            dprof.wait_attn_s0_ms, dprof.wait_attn_s1_ms, dprof.wait_moe_s0_ms, dprof.wait_moe_s1_ms,
+            dprof.wait_engram_ms, tail_gpu_ms, rdma_ms_accum,
+            dprof.rdma_s0_ms, dprof.rdma_s1_ms, dprof.rdma_engram_ms);
+      }
+    }
   }
 
   // Save captured target hiddens (layers 37, 38, 39) per slot for 3-stage DSpark!
@@ -1660,10 +1950,10 @@ MetalStepOutput run_metal_forward_batched(
     for (uint32_t sid = 0; sid < 8u; ++sid) {
       if (!slot_touched[sid]) continue;
       auto& st = eng->slots[sid];
-      st.csa_len[0] = std::min(slot_max_pos[sid], max_csa);
+      st.csa_len[0] = std::min(slot_max_pos[sid] / 2u, max_csa);
       st.csa_len[1] = std::min(slot_max_pos[sid] / 2u, max_csa);
       st.csa_len[2] = std::min(slot_max_pos[sid] / 2u, max_csa);
-      st.csa_len[3] = std::min(slot_max_pos[sid] / 2u, max_csa);
+      st.csa_len[3] = std::min(slot_max_pos[sid], max_csa);
     }
   }
 
@@ -1778,11 +2068,13 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
   }
 
   double rdma_ms_accum = 0.0;
+  const bool use_uma = need_rdma && eng->use_uma_sync && (S <= 16u);
+  if (use_uma) reset_uma_mbox(eng);
 
   // 3. Run main_proj -> main_norm -> 3 DSpark Stages -> final_norm -> base_logits_local!
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = new_conc_enc(cb);
 
     KernelRunArgsHost dargs = make_run_args(eng, 0, S);
     dargs.n_routed_experts = ds.n_experts;  // 128
@@ -1790,7 +2082,7 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
     dargs.rope_theta = cfg.rope_theta;      // Plain RoPE 10000
     dargs.flags = (dual_slice ? 1u : 0u) | 64u;  // bit 6 = uniform [0.25, 0.25, 0.25, 0.25] pre_mix!
 
-    // Project target context hiddens: main_norm(main_proj(target_hidden_3x))
+    // Project target context hiddens: main_norm(main_proj(target_hidden_3x)) || embed_init_streams CONCURRENT!
     if (total_ctx > 0u) {
       GemmDimsHost d_mp{total_ctx, H, H3, H, 0, 0, 0, 0};
       [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
@@ -1802,14 +2094,6 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       [enc setBytes:&d_mp length:sizeof(d_mp) atIndex:5];
       [enc dispatchThreadgroups:MTLSizeMake((H + 3u) / 4u, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-      [enc setComputePipelineState:eng->pipes.rmsnorm_rows_inplace];
-      [enc setBuffer:eng->acts.dspark_ctx_h offset:0 atIndex:0];
-      [enc setBuffer:ds.main_norm offset:0 atIndex:1];
-      [enc setBytes:&total_ctx length:sizeof(total_ctx) atIndex:2];
-      [enc setBytes:&dargs length:sizeof(dargs) atIndex:3];
-      [enc dispatchThreadgroups:MTLSizeMake(total_ctx, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     // Embed [anchor, noise, noise, noise] + init 4 streams + cur_pre = [0.25, 0.25, 0.25, 0.25]!
@@ -1821,6 +2105,19 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
     [enc setBytes:&dargs length:sizeof(dargs) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(S * 32u, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    gpu_barrier(enc);
+
+    if (total_ctx > 0u) {
+      [enc setComputePipelineState:eng->pipes.rmsnorm_rows_inplace];
+      [enc setBuffer:eng->acts.dspark_ctx_h offset:0 atIndex:0];
+      [enc setBuffer:ds.main_norm offset:0 atIndex:1];
+      [enc setBytes:&total_ctx length:sizeof(total_ctx) atIndex:2];
+      [enc setBytes:&dargs length:sizeof(dargs) atIndex:3];
+      [enc dispatchThreadgroups:MTLSizeMake(total_ctx, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      gpu_barrier(enc);
+    }
 
     std::vector<PendingRdmaOp> rdma_ops;
     rdma_ops.reserve(ds.num_stages * 2u);
@@ -1843,6 +2140,7 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
         [enc setBytes:&d_ckv length:sizeof(d_ckv) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gpu_barrier(enc);
 
         [enc setComputePipelineState:eng->pipes.dspark_ctx_kv_append];
         [enc setBuffer:eng->acts.dspark_ctx_kv_raw offset:0 atIndex:0];
@@ -1857,30 +2155,32 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       }
 
-      // Stage Attention: mHC collapse -> wq_a -> q_norm -> wq_b + blk_kv -> Plain RoPE -> Non-Causal Block Attn -> o_a/o_b -> mHC expand
-      [enc setComputePipelineState:eng->pipes.mhc_collapse_and_norm];
-      [enc setBuffer:cur_streams offset:0 atIndex:0];
-      [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
-      [enc setBuffer:lw.hc_attn_fn offset:0 atIndex:2];
-      [enc setBuffer:lw.hc_attn_base offset:0 atIndex:3];
-      [enc setBuffer:lw.hc_attn_scale offset:0 atIndex:4];
-      [enc setBuffer:lw.attn_norm offset:0 atIndex:5];
-      [enc setBuffer:eng->acts.x_norm offset:0 atIndex:6];
-      [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:7];
-      [enc setBytes:&dargs length:sizeof(dargs) atIndex:8];
-      [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      // Stage Attention: mHC collapse (leaves x_f16 ready) -> (wq_a || blk_kv CONCURRENT) -> q_norm -> wq_b -> RoPE -> Block Attn -> o_a/o_b -> mHC expand
+      encode_mhc_collapse(eng, enc, cur_streams, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale, lw.attn_norm, dargs);
 
       GemmDimsHost d_qa{S, cfg.q_lora_rank, H, cfg.q_lora_rank, 0, 0, 0, 0};
-      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-      [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+      [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
       [enc setBuffer:lw.wq_a_q offset:0 atIndex:1];
       [enc setBuffer:lw.wq_a_s offset:0 atIndex:2];
       [enc setBuffer:eng->acts.q_a offset:0 atIndex:3];
       [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
       [enc setBytes:&d_qa length:sizeof(d_qa) atIndex:5];
-      [enc dispatchThreadgroups:MTLSizeMake((cfg.q_lora_rank + 3u) / 4u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake((cfg.q_lora_rank + 1u) / 2u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+      GemmDimsHost d_bkv{S, D, H, D, 0, 0, 0, 0};
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+      [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
+      [enc setBuffer:lw.wkv_q offset:0 atIndex:1];
+      [enc setBuffer:lw.wkv_s offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.kv_new offset:0 atIndex:3];
+      [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
+      [enc setBytes:&d_bkv length:sizeof(d_bkv) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((D + 1u) / 2u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+      gpu_barrier(enc);
 
       const uint32_t qdim = cfg.q_lora_rank;
       const float eps = cfg.rms_norm_eps;
@@ -1894,28 +2194,23 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+      gpu_barrier(enc);
+      encode_f32_to_f16(eng, enc, eng->acts.q_a, eng->acts.q_a_f16, S * cfg.q_lora_rank);
+      gpu_barrier(enc);
+
       const uint32_t q_loc = plan.head_count * D;
       GemmDimsHost d_qb{S, q_loc, cfg.q_lora_rank, q_loc, 0, 0, 0, 0};
-      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-      [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+      [enc setBuffer:eng->acts.q_a_f16 offset:0 atIndex:0];
       [enc setBuffer:lw.wq_b_q offset:0 atIndex:1];
       [enc setBuffer:lw.wq_b_s offset:0 atIndex:2];
       [enc setBuffer:eng->acts.q_all offset:0 atIndex:3];
       [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
       [enc setBytes:&d_qb length:sizeof(d_qb) atIndex:5];
-      [enc dispatchThreadgroups:MTLSizeMake((q_loc + 3u) / 4u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake((q_loc + 1u) / 2u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-      GemmDimsHost d_bkv{S, D, H, D, 0, 0, 0, 0};
-      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-      [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
-      [enc setBuffer:lw.wkv_q offset:0 atIndex:1];
-      [enc setBuffer:lw.wkv_s offset:0 atIndex:2];
-      [enc setBuffer:eng->acts.kv_new offset:0 atIndex:3];
-      [enc setBuffer:eng->acts.dummy_bf16 offset:0 atIndex:4];
-      [enc setBytes:&d_bkv length:sizeof(d_bkv) atIndex:5];
-      [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      gpu_barrier(enc);
 
       [enc setComputePipelineState:eng->pipes.dspark_q_blk_kv_rope];
       [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
@@ -1928,6 +2223,8 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       [enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
       [enc dispatchThreadgroups:MTLSizeMake(S * (plan.head_count + 1u), 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+      gpu_barrier(enc);
 
       [enc setComputePipelineState:eng->pipes.dspark_block_attn];
       [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
@@ -1945,10 +2242,14 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+      gpu_barrier(enc);
+      encode_f32_to_f16(eng, enc, eng->acts.attn_out, eng->acts.x_f16, S * plan.head_count * D);
+      gpu_barrier(enc);
+
       const uint32_t ngrp = plan.num_local_groups;
       const uint32_t orank = cfg.o_lora_rank;
-      [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8];
-      [enc setBuffer:eng->acts.attn_out offset:0 atIndex:0];
+      [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8_f16x];
+      [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
       [enc setBuffer:lw.woa_q offset:0 atIndex:1];
       [enc setBuffer:lw.woa_s offset:0 atIndex:2];
       [enc setBuffer:lw.oa_gdesc offset:0 atIndex:3];
@@ -1956,53 +2257,50 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       [enc setBytes:&ngrp length:sizeof(ngrp) atIndex:5];
       [enc setBytes:&orank length:sizeof(orank) atIndex:6];
       [enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
-      [enc dispatchThreadgroups:MTLSizeMake((plan.local_o_rank + 3u) / 4u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake((plan.local_o_rank + 1u) / 2u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+      gpu_barrier(enc);
+      encode_f32_to_f16(eng, enc, eng->acts.oa_out, eng->acts.x_f16, S * plan.local_o_rank);
+      gpu_barrier(enc);
 
       const size_t ob_q_half_bytes = size_t(H_half) * plan.local_o_rank;
-      const size_t ob_s_half_bytes = size_t(H_half / 32u) * ((plan.local_o_rank + 31u) / 32u);
+      const size_t ob_s_half_bytes = size_t(H_half) * ((plan.local_o_rank + 31u) / 32u);
       id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
       id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
       GemmDimsHost d_ob0{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
-      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-      [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+      [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
       [enc setBuffer:lw.wob_q offset:0 atIndex:1];
       [enc setBuffer:lw.wob_s offset:0 atIndex:2];
       [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
       [enc setBuffer:dst_s0 offset:0 atIndex:4];
       [enc setBytes:&d_ob0 length:sizeof(d_ob0) atIndex:5];
-      [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
       PendingRdmaOp op{};
       op.kind = 0;
       if (dual_slice) {
-        [enc endEncoding];
-        op.sig_s0 = ++eng->event_val;
-        [cb encodeSignalEvent:eng->shared_event value:op.sig_s0];
-        enc = [cb computeCommandEncoder];
+        encode_rdma_signal_only(eng, cb, enc, use_uma, op.sig_s0);
       }
 
       GemmDimsHost d_ob1{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
-      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_tiled];
-      [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+      [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+      [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
       [enc setBuffer:lw.wob_q offset:ob_q_half_bytes atIndex:1];
       [enc setBuffer:lw.wob_s offset:ob_s_half_bytes atIndex:2];
       [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
       [enc setBuffer:dst_s1 offset:0 atIndex:4];
       [enc setBytes:&d_ob1 length:sizeof(d_ob1) atIndex:5];
-      [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
       if (need_rdma) {
-        [enc endEncoding];
-        op.sig_s1 = ++eng->event_val;
-        op.wait_s0 = ++eng->event_val;
-        op.wait_s1 = ++eng->event_val;
-        [cb encodeSignalEvent:eng->shared_event value:op.sig_s1];
-        [cb encodeWaitForEvent:eng->shared_event value:op.wait_s1];
+        encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
         rdma_ops.push_back(op);
-        enc = [cb computeCommandEncoder];
+      } else {
+        gpu_barrier(enc);
       }
 
       [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
@@ -2016,10 +2314,11 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       [enc setBytes:&dargs length:sizeof(dargs) atIndex:7];
       [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      gpu_barrier(enc);
       std::swap(cur_streams, nxt_streams);
 
       // Stage MoE (E=128, top_k=3!)
-      encode_moe_sublayer(eng, cb, enc, lw, cur_streams, nxt_streams, dargs, need_rdma, dual_slice, rdma_ops);
+      encode_moe_sublayer(eng, cb, enc, lw, cur_streams, nxt_streams, dargs, need_rdma, dual_slice, use_uma, rdma_ops);
     }
 
     // Final DSpark norm (mtp.2.norm) + local base logits [B * proposal_len, vocab_local] ONCE!
@@ -2032,6 +2331,8 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
     [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+    gpu_barrier(enc);
+
     [enc setComputePipelineState:eng->pipes.lm_head_logits_local];
     [enc setBuffer:eng->acts.x_norm offset:0 atIndex:0];
     [enc setBuffer:eng->weights.lm_head_bf16 offset:0 atIndex:1];
@@ -2042,7 +2343,7 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
 
     [enc endEncoding];
     [cb commit];
-    drain_rdma_ops(eng, rdma_ops, S, dual_slice, rdma_ms_accum);
+    drain_rdma_ops(eng, rdma_ops, S, dual_slice, use_uma, rdma_ms_accum);
     [cb waitUntilCompleted];
   }
 
@@ -2251,8 +2552,10 @@ dsv41_engine_t* dsv41_engine_create(
       write_err(err_buf, err_cap, "Failed to create MTLCommandQueue");
       return nullptr;
     }
-    eng->shared_event = [eng->device newSharedEvent];
-    [eng->shared_event setSignaledValue:0];
+    eng->gpu_event = [eng->device newSharedEvent];
+    [eng->gpu_event setSignaledValue:0];
+    eng->cpu_event = [eng->device newSharedEvent];
+    [eng->cpu_event setSignaledValue:0];
 
     NSError* ns_err = nil;
     if (opts->metallib_path && opts->metallib_path[0] != '\0') {
@@ -2306,9 +2609,14 @@ dsv41_engine_t* dsv41_engine_create(
     auto& p = eng->pipes;
     p.embed_init_streams = load_pipe(eng->device, eng->library, "dsv41_embed_init_streams", perr);
     p.mhc_collapse_and_norm = load_pipe(eng->device, eng->library, "dsv41_mhc_collapse_and_norm", perr);
+    p.mhc_collapse_rms_and_flat_rms = load_pipe(eng->device, eng->library, "dsv41_mhc_collapse_rms_and_flat_rms", perr);
+    p.mhc_fn_proj_bf16_splitk = load_pipe(eng->device, eng->library, "dsv41_mhc_fn_proj_bf16_splitk", perr);
+    p.mhc_sinkhorn_finalize = load_pipe(eng->device, eng->library, "dsv41_mhc_sinkhorn_finalize", perr);
     p.mhc_expand_dual_slice_bf16 = load_pipe(eng->device, eng->library, "dsv41_mhc_expand_dual_slice_bf16", perr);
     p.final_collapse_rms_norm = load_pipe(eng->device, eng->library, "dsv41_final_collapse_rms_norm", perr);
+    p.f32_to_f16_flat = load_pipe(eng->device, eng->library, "dsv41_f32_to_f16_flat", perr);
     p.mxfp8_gemm_tiled = load_pipe(eng->device, eng->library, "dsv41_mxfp8_gemm_tiled", perr);
+    p.mxfp8_gemm_f16x = load_pipe(eng->device, eng->library, "dsv41_mxfp8_gemm_f16x", perr);
     p.f32_gemm_tiled = load_pipe(eng->device, eng->library, "dsv41_f32_gemm_tiled", perr);
     p.rms_norm_rows = load_pipe(eng->device, eng->library, "dsv41_rms_norm_rows", perr);
     p.rope_q_and_kv_append = load_pipe(eng->device, eng->library, "dsv41_rope_q_and_kv_append", perr);
@@ -2322,7 +2630,9 @@ dsv41_engine_t* dsv41_engine_create(
     p.sparse_mla_2kv_splitk = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_2kv_splitk", perr);
     p.sparse_mla_splitk_reduce_invrope = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_splitk_reduce_invrope", perr);
     p.attn_oa_group_sparse_mxfp8 = load_pipe(eng->device, eng->library, "dsv41_attn_oa_group_sparse_mxfp8", perr);
+    p.attn_oa_group_sparse_mxfp8_f16x = load_pipe(eng->device, eng->library, "dsv41_attn_oa_group_sparse_mxfp8_f16x", perr);
     p.moe_router_score_f32 = load_pipe(eng->device, eng->library, "dsv41_moe_router_score_f32", perr);
+    p.moe_router_score_bf16 = load_pipe(eng->device, eng->library, "dsv41_moe_router_score_bf16", perr);
     p.moe_router_topk_dedup = load_pipe(eng->device, eng->library, "dsv41_moe_router_topk_dedup", perr);
     p.moe_routed_mxfp4_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_routed_mxfp4_gate_up_2d", perr);
     p.moe_shared_mxfp8_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_shared_mxfp8_gate_up_2d", perr);
@@ -2340,6 +2650,8 @@ dsv41_engine_t* dsv41_engine_create(
     p.dspark_block_attn = load_pipe(eng->device, eng->library, "dsv41_dspark_block_attn", perr);
     p.dspark_markov_step_stage1 = load_pipe(eng->device, eng->library, "dsv41_dspark_markov_step_stage1", perr);
     p.persistent_superkernel_probe = load_pipe(eng->device, eng->library, "dsv41_persistent_superkernel_probe", perr);
+    p.uma_signal_only = load_pipe(eng->device, eng->library, "dsv41_uma_signal_only", perr);
+    p.uma_signal_and_wait = load_pipe(eng->device, eng->library, "dsv41_uma_signal_and_wait", perr);
     if (!perr.empty()) {
       write_err(err_buf, err_cap, perr);
       return nullptr;
@@ -2384,9 +2696,14 @@ dsv41_engine_t* dsv41_engine_create(
     a.streams_b = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * H * sizeof(float));
     a.cur_pre = alloc_act(eng->device, size_t(B_max) * eng->cfg.hc_mult * sizeof(float));
     a.hc_mix = alloc_act(eng->device, size_t(B_max) * 24u * sizeof(float));
+    a.mhc_inv_rms = alloc_act(eng->device, size_t(B_max) * sizeof(float));
+    a.mhc_fn_partials = alloc_act(eng->device, size_t(B_max) * 24u * 4u * sizeof(float));
 
     a.x_norm = alloc_act(eng->device, size_t(B_max) * H * sizeof(float));
+    const uint32_t x_f16_cols = std::max<uint32_t>(H, std::max<uint32_t>(eng->plan.head_count * D, eng->plan.local_o_rank));
+    a.x_f16 = alloc_act(eng->device, size_t(B_max) * x_f16_cols * sizeof(uint16_t));
     a.q_a = alloc_act(eng->device, size_t(B_max) * eng->cfg.q_lora_rank * sizeof(float));
+    a.q_a_f16 = alloc_act(eng->device, size_t(B_max) * eng->cfg.q_lora_rank * sizeof(uint16_t));
     a.q_all = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * D * sizeof(float));
     a.kv_new = alloc_act(eng->device, size_t(B_max) * D * sizeof(float));
     a.mla_part_out = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * eng->split_k * D * sizeof(float));
@@ -2467,6 +2784,10 @@ dsv41_engine_t* dsv41_engine_create(
     a.probe_barrier = alloc_act(eng->device, sizeof(GridBarrierHost));
     a.probe_mbox = alloc_act(eng->device, sizeof(UmaMailboxHost));
     a.probe_ping_pong = alloc_act(eng->device, size_t(H) * sizeof(float));
+    a.uma_mbox = alloc_act(eng->device, 256u);
+  }
+  if (const char* env_uma = std::getenv("DSV41_USE_UMA_SYNC")) {
+    eng->use_uma_sync = (std::atoi(env_uma) != 0);
   }
 
   eng->scheduler = std::make_unique<dsv41::sched::ContinuousBatchScheduler>(
@@ -2853,13 +3174,13 @@ int32_t dsv41_run_ceiling_bench(
     const auto te0 = std::chrono::steady_clock::now();
     for (uint32_t i = 0; i < n; ++i) {
       id<MTLCommandBuffer> cb = [engine->queue commandBufferWithUnretainedReferences];
-      const uint64_t sig = ++engine->event_val;
-      const uint64_t ack = ++engine->event_val;
-      [cb encodeSignalEvent:engine->shared_event value:sig];
-      [cb encodeWaitForEvent:engine->shared_event value:ack];
+      const uint64_t sig = ++engine->gpu_event_val;
+      const uint64_t ack = ++engine->cpu_event_val;
+      [cb encodeSignalEvent:engine->gpu_event value:sig];
+      [cb encodeWaitForEvent:engine->cpu_event value:ack];
       [cb commit];
-      spin_wait_event(engine->shared_event, sig);
-      [engine->shared_event setSignaledValue:ack];
+      spin_wait_event(engine->gpu_event, sig);
+      [engine->cpu_event setSignaledValue:ack];
       [cb waitUntilCompleted];
     }
     out_res->event_handoff_us = (elapsed_ms(te0) * 1000.0) / double(n);

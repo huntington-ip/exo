@@ -354,7 +354,7 @@ def ensure_engram_hash_table(model_dir: str | Path) -> Path | None:
         )
 
         raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        args = ModelArgs.from_dict(raw_cfg)
+        args = ModelArgs.from_dict(raw_cfg.get("text_config", raw_cfg))
         token_map, vocab = build_compressed_token_map(tok_path)
         layout = EngramLayout.from_args(args)
         h0 = NgramHasher(layout, 0, token_map, vocab, args.engram_pad_token_id)
@@ -362,7 +362,7 @@ def ensure_engram_hash_table(model_dir: str | Path) -> Path | None:
 
         vs = len(token_map)
         mn = int(layout.max_ngram_size)
-        nh = int(layout.n_heads)
+        nh = int(args.engram_n_heads)
         cols = (mn - 1) * nh
         tmp_path = out_path.with_suffix(".bin.tmp")
         with tmp_path.open("wb") as f:

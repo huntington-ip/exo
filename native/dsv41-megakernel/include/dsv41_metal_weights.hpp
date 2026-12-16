@@ -87,12 +87,15 @@ struct MetalEngramChunk {
 
 struct MetalEngramWeights {
   bool present = false;
-  bool gpu_sharded = false;  // true on world_size >= 2; false -> host pread fallback
+  bool gpu_sharded = false;  // true only if DSV41_ENGRAM_GPU=1
+  bool cpu_sharded = false;  // default on world_size >= 2: plain CPU RAM shard (0 GPU wired bytes!)
   uint32_t layer_idx = 0;
   uint64_t total_rows = 0;
   uint64_t local_row_start = 0;
   uint64_t local_row_count = 0;
   std::vector<MetalEngramChunk> chunks;
+  std::vector<uint8_t> cpu_w_q;  // [local_row_count * 256] E4M3 in plain CPU RAM
+  std::vector<uint8_t> cpu_w_s;  // [local_row_count * 8] UE8M0 in plain CPU RAM
 
   // Host pread fallback (used on world_size == 1 or DSV41_ENGRAM_HOST=1)
   int host_w_fd = -1;
