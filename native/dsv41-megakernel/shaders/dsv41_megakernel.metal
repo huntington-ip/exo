@@ -165,15 +165,12 @@ inline float ue8m0_scale(uchar e) {
   return select(select(normal, 5.877471754e-39f, e == 0), 0.0f, e == 255);
 }
 
-// Bit-exact ALU FP8 E4M3 -> half4 (verified 0/256 mismatches vs kFp8E4M3Lut, zero constant-cache contention!)
+// Rebias E4M3 by multiplying its half representation by 2^(15-7).
 inline half4 fp8_to_half4(uint w) {
-  ushort4 b = ushort4(w & 0xFFu, (w >> 8) & 0xFFu, (w >> 16) & 0xFFu, (w >> 24) & 0xFFu);
-  ushort4 sgn = (b & ushort4(0x80u)) << 8;
-  ushort4 mag = b & ushort4(0x7Fu);
-  half4 norm_v = as_type<half4>(ushort4(sgn | ((mag << 7) + ushort4(0x2000u))));
-  half4 sub_v = as_type<half4>(ushort4(sgn | as_type<ushort4>(half4(mag) * half(0.001953125h))));
-  half4 v = select(norm_v, sub_v, mag < ushort4(8u));
-  return select(v, half4(0.0h), mag == ushort4(0x7Fu));
+  ushort4 bytes = ushort4(as_type<uchar4>(w));
+  ushort4 mag = bytes & 127u;
+  ushort4 bits = (mag << 7) | ((bytes & 128u) << 8);
+  return select(as_type<half4>(bits) * half(256), half4(0.0h), mag == ushort4(127u));
 }
 
 // Bit-exact ALU FP4 E2M1 (4 nibbles in low 16 bits) -> half4 (zero LUT!)
@@ -2103,31 +2100,70 @@ kernel void dsv41_sparse_mla_2kv_splitk(
   float4 acc = float4(0.0f);
   float m = -INFINITY;
   float l = 0.0f;
-  threadgroup float smem_dot[4];
+  // Alternate banks so the next publish barrier also protects this read.
+  threadgroup float scores[2][4][4];
+  uint bank = 0;
+  const uint valid_csa = min(meta[s].csa_len, (pos + 1u) / max(1u, args.compress_ratio));
 
   device const float* slot_swa = kv_cache_pool + size_t(slot) * sp.max_seq * D;
   device const float* slot_csa = (csa_cnt > 0u) ? (csa_kv_pool + size_t(slot) * sp.max_csa * D) : nullptr;
   device const uint* topk_row = (csa_cnt > 0u) ? (csa_topk_indices + size_t(s) * sp.topk_stride) : nullptr;
 
-  for (uint idx = k_lo; idx < k_hi; ++idx) {
+  uint idx = k_lo;
+  while (idx < k_hi) {
+    // Share one barrier across four contiguous keys. Keep online softmax
+    // updates in their original order and fall back at ring and pool edges.
+    const bool sliding = idx < swa_len;
+    const uint start = sliding ? (swa_start + idx) % sp.max_seq : idx - swa_len;
+    const bool contiguous = sliding ? (idx + 4u <= swa_len && start + 4u <= sp.max_seq)
+                                    : (valid_csa <= args.index_topk && start + 4u <= valid_csa);
+    if (idx + 4u <= k_hi && contiguous) {
+      device const float* pool = sliding ? slot_swa : slot_csa;
+      float4 keys[4];
+      threadgroup float (*partials)[4] = scores[bank];
+      bank ^= 1u;
+      #pragma unroll
+      for (uint t = 0; t < 4; ++t) {
+        keys[t] = *reinterpret_cast<device const float4*>(pool + size_t(start+t) * D + d4);
+        float dp = simd_sum(dot(qv, keys[t]));
+        if (simd_lane == 0) partials[t][simd_id] = dp;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      #pragma unroll
+      for (uint t = 0; t < 4; ++t) {
+        threadgroup float* row = partials[t];
+        float score = (row[0] + row[1] + row[2] + row[3]) * args.attn_scale;
+        float new_m = max(m, score);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - new_m);
+        float p = exp(score - new_m);
+        l = l * alpha + p;
+        acc = acc * alpha + p * keys[t];
+        m = new_m;
+      }
+      idx += 4u;
+      continue;
+    }
     device const float* kv_ptr;
     if (idx < swa_len) {
       const uint ring_idx = (swa_start + idx) % sp.max_seq;
       kv_ptr = slot_swa + size_t(ring_idx) * D;
     } else {
-      uint ci = topk_row[idx - swa_len];
-      if (ci >= sp.max_csa) continue;
+      const uint offset = idx - swa_len;
+      // Keep the original split boundaries, including padded positions.
+      if (offset >= valid_csa) break;
+      uint ci = valid_csa <= args.index_topk ? offset : topk_row[offset];
+      if (ci >= sp.max_csa) { ++idx; continue; }
       kv_ptr = slot_csa + size_t(ci) * D;
     }
 
     float4 kv = (d4 + 3u < D) ? (*reinterpret_cast<device const float4*>(kv_ptr + d4)) : float4(0.0f);
     float dp = simd_sum(dot(qv, kv));
+    ++idx;
+    threadgroup float* smem_dot = scores[bank][0];
+    bank ^= 1u;
     if (simd_lane == 0) smem_dot[simd_id] = dp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float score = (smem_dot[0] + smem_dot[1] + smem_dot[2] + smem_dot[3]) * args.attn_scale;
-    // All four SIMD groups must read this score before any group
-    // overwrites its partial with the next key's dot product.
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float new_m = max(m, score);
     float alpha = (m == -INFINITY) ? 0.0f : exp(m - new_m);
@@ -2304,7 +2340,9 @@ kernel void dsv41_sparse_mla_swa_fused_f16(
   float4 acc = float4(0.0f);
   float m = -INFINITY;
   float l = 0.0f;
-  threadgroup float smem_dot[4][4];
+  // The next iteration writes a separate bank before synchronizing.
+  threadgroup float scores[2][4][4];
+  uint bank = 0;
 
   uint idx = 0u;
   for (; idx + 3u < swa_len; idx += 4u) {
@@ -2320,6 +2358,8 @@ kernel void dsv41_sparse_mla_swa_fused_f16(
     float d1 = simd_sum(dot(qv, k1));
     float d2 = simd_sum(dot(qv, k2));
     float d3 = simd_sum(dot(qv, k3));
+    threadgroup float (*smem_dot)[4] = scores[bank];
+    bank ^= 1u;
     if (simd_lane == 0u) {
       smem_dot[0][simd_id] = d0;
       smem_dot[1][simd_id] = d1;
@@ -2331,7 +2371,6 @@ kernel void dsv41_sparse_mla_swa_fused_f16(
     float sc1 = (smem_dot[1][0] + smem_dot[1][1] + smem_dot[1][2] + smem_dot[1][3]) * args.attn_scale;
     float sc2 = (smem_dot[2][0] + smem_dot[2][1] + smem_dot[2][2] + smem_dot[2][3]) * args.attn_scale;
     float sc3 = (smem_dot[3][0] + smem_dot[3][1] + smem_dot[3][2] + smem_dot[3][3]) * args.attn_scale;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float bm = max(max(sc0, sc1), max(sc2, sc3));
     float new_m = max(m, bm);
@@ -2348,10 +2387,11 @@ kernel void dsv41_sparse_mla_swa_fused_f16(
     const uint r = pow2_ring ? ((swa_start + idx) & ring_mask) : ((swa_start + idx) % sp.max_seq);
     float4 kv = *reinterpret_cast<device const float4*>(slot_swa + size_t(r) * D + d4);
     float dp = simd_sum(dot(qv, kv));
+    threadgroup float (*smem_dot)[4] = scores[bank];
+    bank ^= 1u;
     if (simd_lane == 0u) smem_dot[0][simd_id] = dp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sc = (smem_dot[0][0] + smem_dot[0][1] + smem_dot[0][2] + smem_dot[0][3]) * args.attn_scale;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     float new_m = max(m, sc);
     float alpha = (m == -INFINITY) ? 0.0f : exp(m - new_m);
     float p = exp(sc - new_m);
@@ -4109,7 +4149,7 @@ kernel void dsv41_dspark_block_attn(
   float m = attn_sink[h];
   float l = 1.0f;
   float4 acc = float4(0.0f);
-  threadgroup float smem[4];
+  threadgroup float scores[2][4];
 
   device const float* p_base = kv_prefix + size_t(slot) * ring_size * D;
   for (uint idx = 0; idx < swa_len + block_size; ++idx) {
@@ -4118,10 +4158,10 @@ kernel void dsv41_dspark_block_attn(
         : (kv_block + (size_t(b) * block_size + (idx - swa_len)) * D);
     float4 kv = (d4 + 3u < D) ? (*reinterpret_cast<device const float4*>(kv_ptr + d4)) : float4(0.0f);
     float dp = simd_sum(dot(qv, kv));
+    threadgroup float* smem = scores[idx & 1u];
     if (simd_lane == 0) smem[simd_id] = dp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float score = (smem[0] + smem[1] + smem[2] + smem[3]) * args.attn_scale;
-    threadgroup_barrier(mem_flags::mem_threadgroup);  // Finish reading before reuse.
 
     float nm = max(m, score);
     float alpha = exp(m - nm);

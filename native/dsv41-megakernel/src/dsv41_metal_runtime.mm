@@ -1026,9 +1026,17 @@ void encode_moe_sublayer(
   [enc setBuffer:lw.exp_w3_s offset:0 atIndex:6];
   [enc setBuffer:eng->acts.exp_act offset:0 atIndex:7];
   [enc setBytes:&args length:sizeof(args) atIndex:8];
-  [enc dispatchThreadgroupsWithIndirectBuffer:eng->acts.dispatch_gate_up
-                         indirectBufferOffset:0
-                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  // The row-local router writes exactly S*K entries, including repeated
+  // experts across rows. Only deduplicated batches need an indirect grid.
+  if (S == 1u || (args.flags & dsv41::kRowLocalExperts)) {
+    const uint32_t entries = std::max(1u, S * std::min(args.top_k, 8u));
+    [enc dispatchThreadgroups:MTLSizeMake(entries, (I_loc + 1u) / 2u, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  } else {
+    [enc dispatchThreadgroupsWithIndirectBuffer:eng->acts.dispatch_gate_up
+                           indirectBufferOffset:0
+                          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  }
 
   gpu_barrier(enc);
 
@@ -1795,7 +1803,7 @@ MetalStepOutput run_metal_forward_batched(
       }
 
       // ==== LIGHTNING INDEXER + TOP-512 SELECTION (Layers 2, 8, 14, 20, 24, 28, 32, 36) ====
-      if (has_csa2 && lw.has_indexer && kv_src >= 0) {
+      if (any_csa_pos && has_csa2 && lw.has_indexer && kv_src >= 0) {
         const uint32_t kvs = static_cast<uint32_t>(kv_src);
         const uint32_t idx_dim = cfg.index_n_heads * cfg.index_head_dim;  // 4096
 
@@ -1852,18 +1860,18 @@ MetalStepOutput run_metal_forward_batched(
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
           gpu_barrier(enc);
-        }
 
-        // Top-512 selection (fast path for valid_csa <= 512 writes [0..valid_csa-1] directly!)
-        [enc setComputePipelineState:eng->pipes.indexer_topk512];
-        [enc setBuffer:eng->acts.idx_scores offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.row_meta offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.csa_topk offset:0 atIndex:2];
-        [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:3];
-        [enc setBytes:&args length:sizeof(args) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        gpu_barrier(enc);
+          // Short rows address compressed keys directly in split-K attention.
+          [enc setComputePipelineState:eng->pipes.indexer_topk512];
+          [enc setBuffer:eng->acts.idx_scores offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.csa_topk offset:0 atIndex:2];
+          [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:3];
+          [enc setBytes:&args length:sizeof(args) atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          gpu_barrier(enc);
+        }
       }
 
       // KERNEL 7: Fused Single-Pass SWA MLA -> FP16 (or Dual-KV Split-K + FP16 Reduce when CSA active!)
@@ -2839,7 +2847,13 @@ dsv41_engine_t* dsv41_engine_create(
     return nullptr;
   }
 
+#if DSV41_PROSE_PROFILE
+  uint32_t draft_block = 3u;  // Target anchor plus two proposals.
+  constexpr bool allow_prompt_lookup = false;
+#else
   uint32_t draft_block = dsv41::kDsparkBlockSize;
+  constexpr bool allow_prompt_lookup = true;
+#endif
   if (const char* width = std::getenv("DSV41_DSPARK_WIDTH")) {
     if (width[0] < '1' || width[0] > '4' || width[1] != '\0') {
       write_err(err_buf, err_cap, "DSV41_DSPARK_WIDTH must be 1, 2, 3 or 4");
@@ -2849,6 +2863,9 @@ dsv41_engine_t* dsv41_engine_create(
     draft_block = 1u + uint32_t(width[0] - '0');
   }
   auto eng = std::make_unique<dsv41_engine>();
+#if DSV41_PROSE_PROFILE
+  eng->draft_min_score = -0.8;
+#endif
   if (const char* score = std::getenv("DSV41_DSPARK_MIN_SCORE")) {
     char* end = nullptr;
     const double value = std::strtod(score, &end);
@@ -3174,7 +3191,7 @@ dsv41_engine_t* dsv41_engine_create(
   eng->scheduler = std::make_unique<dsv41::sched::ContinuousBatchScheduler>(
       eng->cfg.max_batch_slots,
       opts->enable_dspark != 0 && eng->weights.dspark.present,
-      opts->enable_pld != 0,
+      allow_prompt_lookup && opts->enable_pld != 0,
       opts->enable_adaptive_dspark != 0,
       draft_block);
 
