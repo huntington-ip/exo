@@ -50,8 +50,8 @@ from .vision import VisionProcessor
 
 
 def _should_use_native_v41(bound_instance: BoundInstance) -> bool:
-    """True when EXO_NATIVE_MEGAKERNEL=1 and this DeepSeek-V4.1 instance can run natively."""
-    if os.environ.get("EXO_NATIVE_MEGAKERNEL", "0") != "1":
+    """True unless EXO_NATIVE_MEGAKERNEL=0 and this DeepSeek-V4.1 instance can run natively."""
+    if os.environ.get("EXO_NATIVE_MEGAKERNEL", "1") == "0":
         return False
     if not is_native_megakernel_available():
         return False
@@ -199,8 +199,8 @@ class MlxBuilder(Builder):
     def build(
         self,
     ) -> Engine:
-        assert self.inference_model
-        assert self.tokenizer
+        assert self.inference_model is not None
+        assert self.tokenizer is not None
 
         vision_processor = self.vision_processor
 

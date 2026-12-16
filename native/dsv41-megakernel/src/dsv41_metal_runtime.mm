@@ -417,8 +417,10 @@ struct MetalPipelines {
   id<MTLComputePipelineState> embed_init_streams = nil;
   id<MTLComputePipelineState> mhc_collapse_and_norm = nil;
   id<MTLComputePipelineState> mhc_collapse_rms_and_flat_rms = nil;
+  id<MTLComputePipelineState> mhc_collapse_rms_and_flat_rms_f16 = nil;
   id<MTLComputePipelineState> mhc_fn_proj_bf16_splitk = nil;
   id<MTLComputePipelineState> mhc_sinkhorn_finalize = nil;
+  id<MTLComputePipelineState> mhc_expand_bf16_branch = nil;
   id<MTLComputePipelineState> mhc_expand_dual_slice_bf16 = nil;
   id<MTLComputePipelineState> final_collapse_rms_norm = nil;
   id<MTLComputePipelineState> f32_to_f16_flat = nil;
@@ -426,6 +428,7 @@ struct MetalPipelines {
   id<MTLComputePipelineState> mxfp8_gemm_f16x = nil;
   id<MTLComputePipelineState> f32_gemm_tiled = nil;
   id<MTLComputePipelineState> rms_norm_rows = nil;
+  id<MTLComputePipelineState> rms_norm_rows_f16 = nil;
   id<MTLComputePipelineState> rope_q_and_kv_append = nil;
   // KV Compressor + Lightning Indexer
   id<MTLComputePipelineState> comp_save_pending = nil;
@@ -438,14 +441,18 @@ struct MetalPipelines {
   // Attention + MoE
   id<MTLComputePipelineState> sparse_mla_2kv_splitk = nil;
   id<MTLComputePipelineState> sparse_mla_splitk_reduce_invrope = nil;
+  id<MTLComputePipelineState> sparse_mla_splitk_reduce_invrope_f16 = nil;
+  id<MTLComputePipelineState> sparse_mla_swa_fused_f16 = nil;
   id<MTLComputePipelineState> attn_oa_group_sparse_mxfp8 = nil;
   id<MTLComputePipelineState> attn_oa_group_sparse_mxfp8_f16x = nil;
+  id<MTLComputePipelineState> attn_oa_group_sparse_mxfp8_f16io = nil;
   id<MTLComputePipelineState> moe_router_score_f32 = nil;
   id<MTLComputePipelineState> moe_router_score_bf16 = nil;
   id<MTLComputePipelineState> moe_router_topk_dedup = nil;
   id<MTLComputePipelineState> moe_routed_mxfp4_gate_up_2d = nil;
   id<MTLComputePipelineState> moe_shared_mxfp8_gate_up_2d = nil;
   id<MTLComputePipelineState> moe_down_fused_slice_to_bf16 = nil;
+  id<MTLComputePipelineState> moe_down_fused_s1_to_bf16 = nil;
   // Engram
   id<MTLComputePipelineState> engram_gather_chunk_bf16 = nil;
   id<MTLComputePipelineState> bf16_to_f32_flat = nil;
@@ -807,7 +814,6 @@ inline void encode_rdma_signal_only(
     [enc setBuffer:eng->acts.uma_mbox offset:0 atIndex:0];
     [enc setBytes:&v length:sizeof(v) atIndex:1];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-    gpu_barrier(enc);
   } else {
     [enc endEncoding];
     out_sig = ++eng->gpu_event_val;
@@ -872,14 +878,15 @@ inline void encode_mhc_collapse(
     const KernelRunArgsHost& args) {
   const uint32_t S = args.num_rows;
   const uint32_t out_dim = 2u * args.hc_mult + args.hc_mult * args.hc_mult;
-  // 1A || 1B CONCURRENT: Collapsed RMSNorm + Split-K BF16 fn_w projection both read cur_streams!
-  [enc setComputePipelineState:eng->pipes.mhc_collapse_rms_and_flat_rms];
+  // 1A || 1B CONCURRENT: Fused Collapse+RMSNorm+FP16 + Split-K BF16 fn_w projection!
+  [enc setComputePipelineState:eng->pipes.mhc_collapse_rms_and_flat_rms_f16];
   [enc setBuffer:cur_streams offset:0 atIndex:0];
   [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
   [enc setBuffer:norm_w offset:0 atIndex:2];
   [enc setBuffer:eng->acts.x_norm offset:0 atIndex:3];
-  [enc setBuffer:eng->acts.mhc_inv_rms offset:0 atIndex:4];
-  [enc setBytes:&args length:sizeof(args) atIndex:5];
+  [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:4];
+  [enc setBuffer:eng->acts.mhc_inv_rms offset:0 atIndex:5];
+  [enc setBytes:&args length:sizeof(args) atIndex:6];
   [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -893,7 +900,8 @@ inline void encode_mhc_collapse(
 
   gpu_barrier(enc);
 
-  // 1C || f32_to_f16(x_norm -> x_f16) CONCURRENT!
+  // 1C: Register-only float4 Sinkhorn runs CONCURRENTLY with wq_a||wkv or router||shared_gu!
+  // hc_mix is not read until mhc_expand at the end of the sublayer -> ZERO trailing barrier!
   [enc setComputePipelineState:eng->pipes.mhc_sinkhorn_finalize];
   [enc setBuffer:eng->acts.mhc_fn_partials offset:0 atIndex:0];
   [enc setBuffer:eng->acts.mhc_inv_rms offset:0 atIndex:1];
@@ -902,10 +910,7 @@ inline void encode_mhc_collapse(
   [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:4];
   [enc setBytes:&args length:sizeof(args) atIndex:5];
   [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-  encode_f32_to_f16(eng, enc, eng->acts.x_norm, eng->acts.x_f16, S * args.hidden_size);
-  gpu_barrier(enc);
+      threadsPerThreadgroup:MTLSizeMake((args.hc_mult == 4u) ? 1u : 32u, 1, 1)];
 }
 
 struct PendingRdmaOp {
@@ -972,7 +977,7 @@ void encode_moe_sublayer(
   [enc setBuffer:eng->acts.dispatch_down offset:0 atIndex:5];
   [enc setBytes:&args length:sizeof(args) atIndex:6];
   [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      threadsPerThreadgroup:MTLSizeMake((S == 1u) ? 32u : 256u, 1, 1)];
 
   gpu_barrier(enc);
 
@@ -993,71 +998,132 @@ void encode_moe_sublayer(
 
   gpu_barrier(enc);
 
-  // KERNEL 10B+11B FUSED: 16-lane/row (64 thr/TG) Routed + Shared Down -> Dual-Slice BF16 + Overlapped RDMA!
+  // KERNEL 10B+11B FUSED: Zero-atomic S==1 fast path + Single Full-H RDMA for S==1 (Dual-Slice for S>1)!
+  static const bool s_single_slice_s1 =
+      (std::getenv("DSV41_SINGLE_SLICE_S1") == nullptr || std::atoi(std::getenv("DSV41_SINGLE_SLICE_S1")) != 0);
+  const bool single_full_h = (S == 1u) && s_single_slice_s1;
   id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
   id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
 
-  KernelRunArgsHost args_s0 = args;
-  args_s0.slice_start = 0;
-  args_s0.slice_count = H_half;
-  [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
-  [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
-  [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
-  [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
-  [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
-  [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
-  [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
-  [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
-  [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
-  [enc setBuffer:dst_s0 offset:0 atIndex:8];
-  [enc setBytes:&args_s0 length:sizeof(args_s0) atIndex:9];
-  [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  if (single_full_h) {
+    KernelRunArgsHost args_full = args;
+    args_full.slice_start = 0;
+    args_full.slice_count = H;
+    [enc setComputePipelineState:eng->pipes.moe_down_fused_s1_to_bf16];
+    [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
+    [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
+    [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
+    [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
+    [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
+    [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
+    [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
+    [enc setBuffer:dst_s0 offset:0 atIndex:8];
+    [enc setBytes:&args_full length:sizeof(args_full) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake((H + 31u) / 32u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-  PendingRdmaOp op{};
-  op.kind = 0;
-  if (dual_slice) {
-    encode_rdma_signal_only(eng, cb, enc, use_uma, op.sig_s0);
-  }
+    PendingRdmaOp op{};
+    op.kind = 2;  // Full-H [S, H] single all_sum
+    if (need_rdma) {
+      encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
+      rdma_ops.push_back(op);
+    } else {
+      gpu_barrier(enc);
+    }
 
-  KernelRunArgsHost args_s1 = args;
-  args_s1.slice_start = H_half;
-  args_s1.slice_count = H_half;
-  [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
-  [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
-  [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
-  [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
-  [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
-  [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
-  [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
-  [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
-  [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
-  [enc setBuffer:dst_s1 offset:0 atIndex:8];
-  [enc setBytes:&args_s1 length:sizeof(args_s1) atIndex:9];
-  [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-  if (need_rdma) {
-    encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
-    rdma_ops.push_back(op);
-  } else {
+    [enc setComputePipelineState:eng->pipes.mhc_expand_bf16_branch];
+    [enc setBuffer:cur_streams offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
+    [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:2];
+    [enc setBuffer:nxt_streams offset:0 atIndex:3];
+    [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:4];
+    [enc setBytes:&args length:sizeof(args) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     gpu_barrier(enc);
-  }
+    std::swap(cur_streams, nxt_streams);
+  } else {
+    KernelRunArgsHost args_s0 = args;
+    args_s0.slice_start = 0;
+    args_s0.slice_count = H_half;
+    if (S == 1u) {
+      [enc setComputePipelineState:eng->pipes.moe_down_fused_s1_to_bf16];
+    } else {
+      [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
+    }
+    [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
+    [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
+    [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
+    [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
+    [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
+    [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
+    [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
+    [enc setBuffer:dst_s0 offset:0 atIndex:8];
+    [enc setBytes:&args_s0 length:sizeof(args_s0) atIndex:9];
+    if (S == 1u) {
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 31u) / 32u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
 
-  // KERNEL 2B: Dual-Slice Zero-Copy mHC FFN Expand
-  [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
-  [enc setBuffer:cur_streams offset:0 atIndex:0];
-  [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
-  [enc setBuffer:eng->acts.rdma_recv_s1 offset:0 atIndex:2];
-  [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:3];
-  [enc setBuffer:nxt_streams offset:0 atIndex:4];
-  [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:5];
-  [enc setBytes:&split_dim length:sizeof(split_dim) atIndex:6];
-  [enc setBytes:&args length:sizeof(args) atIndex:7];
-  [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
-      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-  gpu_barrier(enc);
-  std::swap(cur_streams, nxt_streams);
+    PendingRdmaOp op{};
+    op.kind = 0;
+    if (dual_slice) {
+      encode_rdma_signal_only(eng, cb, enc, use_uma, op.sig_s0);
+    }
+
+    KernelRunArgsHost args_s1 = args;
+    args_s1.slice_start = H_half;
+    args_s1.slice_count = H_half;
+    if (S == 1u) {
+      [enc setComputePipelineState:eng->pipes.moe_down_fused_s1_to_bf16];
+    } else {
+      [enc setComputePipelineState:eng->pipes.moe_down_fused_slice_to_bf16];
+    }
+    [enc setBuffer:eng->acts.exp_act offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.moe_dedup offset:0 atIndex:1];
+    [enc setBuffer:eng->acts.num_unique offset:0 atIndex:2];
+    [enc setBuffer:lw.exp_w2_q offset:0 atIndex:3];
+    [enc setBuffer:lw.exp_w2_s offset:0 atIndex:4];
+    [enc setBuffer:eng->acts.sh_act offset:0 atIndex:5];
+    [enc setBuffer:lw.sh_w2_q offset:0 atIndex:6];
+    [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
+    [enc setBuffer:dst_s1 offset:0 atIndex:8];
+    [enc setBytes:&args_s1 length:sizeof(args_s1) atIndex:9];
+    if (S == 1u) {
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 31u) / 32u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+      [enc dispatchThreadgroups:MTLSizeMake((H_half + 3u) / 4u, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+
+    if (need_rdma) {
+      encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
+      rdma_ops.push_back(op);
+    } else {
+      gpu_barrier(enc);
+    }
+
+    // KERNEL 2B: Dual-Slice Zero-Copy mHC FFN Expand
+    [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
+    [enc setBuffer:cur_streams offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
+    [enc setBuffer:eng->acts.rdma_recv_s1 offset:0 atIndex:2];
+    [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:3];
+    [enc setBuffer:nxt_streams offset:0 atIndex:4];
+    [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:5];
+    [enc setBytes:&split_dim length:sizeof(split_dim) atIndex:6];
+    [enc setBytes:&args length:sizeof(args) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    gpu_barrier(enc);
+    std::swap(cur_streams, nxt_streams);
+  }
 }
 
 struct DrainProfile {
@@ -1120,6 +1186,18 @@ void drain_rdma_ops(
       rdma_ms_accum += dt;
       if (prof) prof->rdma_engram_ms += dt;
       ack_gpu(op.wait_s1);
+    } else if (op.kind == 2) {
+      const bool is_moe = (sub_idx & 1u) != 0u;
+      const auto tw0 = std::chrono::steady_clock::now();
+      wait_gpu(op.sig_s1);
+      if (prof) (is_moe ? prof->wait_moe_s0_ms : prof->wait_attn_s0_ms) += elapsed_ms(tw0);
+      const auto tr0 = std::chrono::steady_clock::now();
+      eng->transport->all_sum(send_s0, recv_s0, size_t(S) * eng->cfg.hidden_size, dsv41::rdma::DType::BF16);
+      const double dt0 = elapsed_ms(tr0);
+      rdma_ms_accum += dt0;
+      if (prof) prof->rdma_s0_ms += dt0;
+      ack_gpu(op.wait_s1);
+      ++sub_idx;
     } else if (dual_slice && op.sig_s0 > 0) {
       const bool is_moe = (sub_idx & 1u) != 0u;
       const auto tw0 = std::chrono::steady_clock::now();
@@ -1222,6 +1300,13 @@ MetalStepOutput run_metal_forward_batched(
   const uint32_t L = cfg.num_hidden_layers;
   const bool need_rdma = (plan.world_size > 1);
   const bool dual_slice = (eng->opts.sync_mode == DSV41_SYNC_OVERLAP_DUAL_SLICE) && need_rdma;
+  static const bool s_single_slice_s1 =
+      (std::getenv("DSV41_SINGLE_SLICE_S1") == nullptr || std::atoi(std::getenv("DSV41_SINGLE_SLICE_S1")) != 0);
+  const bool single_full_h = (S == 1u) && s_single_slice_s1;
+  bool any_csa_pos = false;
+  for (uint32_t i = 0; i < S; ++i) {
+    if (seq_positions[i] >= cfg.sliding_window) any_csa_pos = true;
+  }
   const uint32_t swa_ring = dsv41::kSwaRingSize;
   const uint32_t max_csa = eng->max_csa;
 
@@ -1516,18 +1601,16 @@ MetalStepOutput run_metal_forward_batched(
 
         const uint32_t qdim = cfg.q_lora_rank;
         const float eps = cfg.rms_norm_eps;
-        [enc setComputePipelineState:eng->pipes.rms_norm_rows];
+        [enc setComputePipelineState:eng->pipes.rms_norm_rows_f16];
         [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
         [enc setBuffer:lw.q_norm offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.q_a offset:0 atIndex:2];
+        [enc setBuffer:eng->acts.q_a_f16 offset:0 atIndex:2];
         [enc setBytes:&S length:sizeof(S) atIndex:3];
         [enc setBytes:&qdim length:sizeof(qdim) atIndex:4];
         [enc setBytes:&eps length:sizeof(eps) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        gpu_barrier(enc);
-        encode_f32_to_f16(eng, enc, eng->acts.q_a, eng->acts.q_a_f16, S * cfg.q_lora_rank);
         gpu_barrier(enc);
 
         const uint32_t q_loc = plan.head_count * D;
@@ -1740,7 +1823,7 @@ MetalStepOutput run_metal_forward_batched(
         gpu_barrier(enc);
       }
 
-      // KERNEL 7A + 7B: Dual-KV Split-K Sparse MLA (SWA 128 + CSA2 top-512) + Inverse RoPE Reduce
+      // KERNEL 7: Fused Single-Pass SWA MLA -> FP16 (or Dual-KV Split-K + FP16 Reduce when CSA active!)
       {
         SplitKParamsHost sp{};
         sp.split_k = eng->split_k;
@@ -1749,47 +1832,59 @@ MetalStepOutput run_metal_forward_batched(
         sp.sliding_window = cfg.sliding_window;  // ALWAYS 128 (matches model.py!)
         sp.topk_stride = cfg.index_topk;
 
-        id<MTLBuffer> csa_pool = (has_csa2 && kv_src >= 0) ? eng->acts.csa_kv_pools[kv_src] : eng->acts.dummy_f32;
-        id<MTLBuffer> topk_buf = has_csa2 ? eng->acts.csa_topk : eng->acts.dummy_f32;
+        if (!has_csa2 || !any_csa_pos) {
+          [enc setComputePipelineState:eng->pipes.sparse_mla_swa_fused_f16];
+          [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.kv_layers[l] offset:0 atIndex:1];
+          [enc setBuffer:lw.attn_sink offset:0 atIndex:2];
+          [enc setBuffer:inv_freq offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:4];
+          [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:5];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+          [enc setBytes:&args length:sizeof(args) atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          gpu_barrier(enc);
+        } else {
+          id<MTLBuffer> csa_pool = (has_csa2 && kv_src >= 0) ? eng->acts.csa_kv_pools[kv_src] : eng->acts.dummy_f32;
+          id<MTLBuffer> topk_buf = has_csa2 ? eng->acts.csa_topk : eng->acts.dummy_f32;
 
-        [enc setComputePipelineState:eng->pipes.sparse_mla_2kv_splitk];
-        [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.kv_layers[l] offset:0 atIndex:1];
-        [enc setBuffer:csa_pool offset:0 atIndex:2];
-        [enc setBuffer:topk_buf offset:0 atIndex:3];
-        [enc setBuffer:eng->acts.row_meta offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.mla_part_out offset:0 atIndex:5];
-        [enc setBuffer:eng->acts.mla_part_ml offset:0 atIndex:6];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
-        [enc setBytes:&args length:sizeof(args) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, eng->split_k, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [enc setComputePipelineState:eng->pipes.sparse_mla_2kv_splitk];
+          [enc setBuffer:eng->acts.q_all offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.kv_layers[l] offset:0 atIndex:1];
+          [enc setBuffer:csa_pool offset:0 atIndex:2];
+          [enc setBuffer:topk_buf offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:4];
+          [enc setBuffer:eng->acts.mla_part_out offset:0 atIndex:5];
+          [enc setBuffer:eng->acts.mla_part_ml offset:0 atIndex:6];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+          [enc setBytes:&args length:sizeof(args) atIndex:8];
+          [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, eng->split_k, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        gpu_barrier(enc);
+          gpu_barrier(enc);
 
-        [enc setComputePipelineState:eng->pipes.sparse_mla_splitk_reduce_invrope];
-        [enc setBuffer:eng->acts.mla_part_out offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.mla_part_ml offset:0 atIndex:1];
-        [enc setBuffer:lw.attn_sink offset:0 atIndex:2];
-        [enc setBuffer:inv_freq offset:0 atIndex:3];
-        [enc setBuffer:eng->acts.row_meta offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.attn_out offset:0 atIndex:5];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-        [enc setBytes:&args length:sizeof(args) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          [enc setComputePipelineState:eng->pipes.sparse_mla_splitk_reduce_invrope_f16];
+          [enc setBuffer:eng->acts.mla_part_out offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.mla_part_ml offset:0 atIndex:1];
+          [enc setBuffer:lw.attn_sink offset:0 atIndex:2];
+          [enc setBuffer:inv_freq offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:4];
+          [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:5];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+          [enc setBytes:&args length:sizeof(args) atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake(S * plan.head_count, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        gpu_barrier(enc);
+          gpu_barrier(enc);
+        }
       }
 
-      // KERNEL 8: Group-Sparse o_a_proj (f16x) -> Dual-Slice o_b_proj (f16x) -> Overlapped TB5 RDMA -> mHC Expand!
+      // KERNEL 8: Group-Sparse o_a_proj (f16->f16 direct!) -> Full-H (S==1) or Dual-Slice o_b_proj -> RDMA -> mHC Expand!
       {
-        encode_f32_to_f16(eng, enc, eng->acts.attn_out, eng->acts.x_f16, S * plan.head_count * D);
-        gpu_barrier(enc);
-
         const uint32_t ngrp = plan.num_local_groups;
         const uint32_t orank = cfg.o_lora_rank;
-        [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8_f16x];
+        [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8_f16io];
         [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
         [enc setBuffer:lw.woa_q offset:0 atIndex:1];
         [enc setBuffer:lw.woa_s offset:0 atIndex:2];
@@ -1802,62 +1897,94 @@ MetalStepOutput run_metal_forward_batched(
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
         gpu_barrier(enc);
-        encode_f32_to_f16(eng, enc, eng->acts.oa_out, eng->acts.x_f16, S * plan.local_o_rank);
-        gpu_barrier(enc);
-
-        const size_t ob_q_half_bytes = size_t(H_half) * plan.local_o_rank;
-        const size_t ob_s_half_bytes = size_t(H_half) * ((plan.local_o_rank + 31u) / 32u);
 
         id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
         id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
-        GemmDimsHost d_ob0{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
-        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
-        [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
-        [enc setBuffer:lw.wob_q offset:0 atIndex:1];
-        [enc setBuffer:lw.wob_s offset:0 atIndex:2];
-        [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
-        [enc setBuffer:dst_s0 offset:0 atIndex:4];
-        [enc setBytes:&d_ob0 length:sizeof(d_ob0) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (single_full_h) {
+          GemmDimsHost d_ob{S, H, plan.local_o_rank, H, 0, 1, 0, 0};
+          [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+          [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+          [enc setBuffer:lw.wob_q offset:0 atIndex:1];
+          [enc setBuffer:lw.wob_s offset:0 atIndex:2];
+          [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
+          [enc setBuffer:dst_s0 offset:0 atIndex:4];
+          [enc setBytes:&d_ob length:sizeof(d_ob) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake((H + 1u) / 2u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-        PendingRdmaOp op{};
-        op.kind = 0;
-        if (dual_slice) {
-          encode_rdma_signal_only(eng, cb, enc, use_uma, op.sig_s0);
-        }
+          PendingRdmaOp op{};
+          op.kind = 2;
+          if (need_rdma) {
+            encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
+            rdma_ops.push_back(op);
+          } else {
+            gpu_barrier(enc);
+          }
 
-        GemmDimsHost d_ob1{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
-        [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
-        [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
-        [enc setBuffer:lw.wob_q offset:ob_q_half_bytes atIndex:1];
-        [enc setBuffer:lw.wob_s offset:ob_s_half_bytes atIndex:2];
-        [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
-        [enc setBuffer:dst_s1 offset:0 atIndex:4];
-        [enc setBytes:&d_ob1 length:sizeof(d_ob1) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-        if (need_rdma) {
-          encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
-          rdma_ops.push_back(op);
-        } else {
+          [enc setComputePipelineState:eng->pipes.mhc_expand_bf16_branch];
+          [enc setBuffer:cur_streams offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:2];
+          [enc setBuffer:nxt_streams offset:0 atIndex:3];
+          [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:4];
+          [enc setBytes:&args length:sizeof(args) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           gpu_barrier(enc);
-        }
+          std::swap(cur_streams, nxt_streams);
+        } else {
+          const size_t ob_q_half_bytes = size_t(H_half) * plan.local_o_rank;
+          const size_t ob_s_half_bytes = size_t(H_half) * ((plan.local_o_rank + 31u) / 32u);
 
-        [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
-        [enc setBuffer:cur_streams offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.rdma_recv_s1 offset:0 atIndex:2];
-        [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:3];
-        [enc setBuffer:nxt_streams offset:0 atIndex:4];
-        [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:5];
-        [enc setBytes:&split_dim length:sizeof(split_dim) atIndex:6];
-        [enc setBytes:&args length:sizeof(args) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        gpu_barrier(enc);
-        std::swap(cur_streams, nxt_streams);
+          GemmDimsHost d_ob0{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
+          [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+          [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+          [enc setBuffer:lw.wob_q offset:0 atIndex:1];
+          [enc setBuffer:lw.wob_s offset:0 atIndex:2];
+          [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
+          [enc setBuffer:dst_s0 offset:0 atIndex:4];
+          [enc setBytes:&d_ob0 length:sizeof(d_ob0) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+          PendingRdmaOp op{};
+          op.kind = 0;
+          if (dual_slice) {
+            encode_rdma_signal_only(eng, cb, enc, use_uma, op.sig_s0);
+          }
+
+          GemmDimsHost d_ob1{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
+          [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
+          [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
+          [enc setBuffer:lw.wob_q offset:ob_q_half_bytes atIndex:1];
+          [enc setBuffer:lw.wob_s offset:ob_s_half_bytes atIndex:2];
+          [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
+          [enc setBuffer:dst_s1 offset:0 atIndex:4];
+          [enc setBytes:&d_ob1 length:sizeof(d_ob1) atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake((H_half + 1u) / 2u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+          if (need_rdma) {
+            encode_rdma_signal_and_wait(eng, cb, enc, use_uma, op.sig_s1, op.wait_s1);
+            rdma_ops.push_back(op);
+          } else {
+            gpu_barrier(enc);
+          }
+
+          [enc setComputePipelineState:eng->pipes.mhc_expand_dual_slice_bf16];
+          [enc setBuffer:cur_streams offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.rdma_recv_s0 offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.rdma_recv_s1 offset:0 atIndex:2];
+          [enc setBuffer:eng->acts.hc_mix offset:0 atIndex:3];
+          [enc setBuffer:nxt_streams offset:0 atIndex:4];
+          [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:5];
+          [enc setBytes:&split_dim length:sizeof(split_dim) atIndex:6];
+          [enc setBytes:&args length:sizeof(args) atIndex:7];
+          [enc dispatchThreadgroups:MTLSizeMake(S * 10u, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+          gpu_barrier(enc);
+          std::swap(cur_streams, nxt_streams);
+        }
       }
 
       // ==== MOE + SHARED EXPERT SUBLAYER ====
@@ -2184,18 +2311,16 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
 
       const uint32_t qdim = cfg.q_lora_rank;
       const float eps = cfg.rms_norm_eps;
-      [enc setComputePipelineState:eng->pipes.rms_norm_rows];
+      [enc setComputePipelineState:eng->pipes.rms_norm_rows_f16];
       [enc setBuffer:eng->acts.q_a offset:0 atIndex:0];
       [enc setBuffer:lw.q_norm offset:0 atIndex:1];
-      [enc setBuffer:eng->acts.q_a offset:0 atIndex:2];
+      [enc setBuffer:eng->acts.q_a_f16 offset:0 atIndex:2];
       [enc setBytes:&S length:sizeof(S) atIndex:3];
       [enc setBytes:&qdim length:sizeof(qdim) atIndex:4];
       [enc setBytes:&eps length:sizeof(eps) atIndex:5];
       [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-      gpu_barrier(enc);
-      encode_f32_to_f16(eng, enc, eng->acts.q_a, eng->acts.q_a_f16, S * cfg.q_lora_rank);
       gpu_barrier(enc);
 
       const uint32_t q_loc = plan.head_count * D;
@@ -2248,7 +2373,7 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
 
       const uint32_t ngrp = plan.num_local_groups;
       const uint32_t orank = cfg.o_lora_rank;
-      [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8_f16x];
+      [enc setComputePipelineState:eng->pipes.attn_oa_group_sparse_mxfp8_f16io];
       [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
       [enc setBuffer:lw.woa_q offset:0 atIndex:1];
       [enc setBuffer:lw.woa_s offset:0 atIndex:2];
@@ -2261,8 +2386,6 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
       gpu_barrier(enc);
-      encode_f32_to_f16(eng, enc, eng->acts.oa_out, eng->acts.x_f16, S * plan.local_o_rank);
-      gpu_barrier(enc);
 
       const size_t ob_q_half_bytes = size_t(H_half) * plan.local_o_rank;
       const size_t ob_s_half_bytes = size_t(H_half) * ((plan.local_o_rank + 31u) / 32u);
@@ -2270,7 +2393,7 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
       GemmDimsHost d_ob0{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
       [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
-      [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
       [enc setBuffer:lw.wob_q offset:0 atIndex:1];
       [enc setBuffer:lw.wob_s offset:0 atIndex:2];
       [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
@@ -2287,7 +2410,7 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
 
       GemmDimsHost d_ob1{S, H_half, plan.local_o_rank, H_half, 0, 1, 0, 0};
       [enc setComputePipelineState:eng->pipes.mxfp8_gemm_f16x];
-      [enc setBuffer:eng->acts.x_f16 offset:0 atIndex:0];
+      [enc setBuffer:eng->acts.oa_out offset:0 atIndex:0];
       [enc setBuffer:lw.wob_q offset:ob_q_half_bytes atIndex:1];
       [enc setBuffer:lw.wob_s offset:ob_s_half_bytes atIndex:2];
       [enc setBuffer:eng->acts.dummy_f32 offset:0 atIndex:3];
@@ -2610,8 +2733,10 @@ dsv41_engine_t* dsv41_engine_create(
     p.embed_init_streams = load_pipe(eng->device, eng->library, "dsv41_embed_init_streams", perr);
     p.mhc_collapse_and_norm = load_pipe(eng->device, eng->library, "dsv41_mhc_collapse_and_norm", perr);
     p.mhc_collapse_rms_and_flat_rms = load_pipe(eng->device, eng->library, "dsv41_mhc_collapse_rms_and_flat_rms", perr);
+    p.mhc_collapse_rms_and_flat_rms_f16 = load_pipe(eng->device, eng->library, "dsv41_mhc_collapse_rms_and_flat_rms_f16", perr);
     p.mhc_fn_proj_bf16_splitk = load_pipe(eng->device, eng->library, "dsv41_mhc_fn_proj_bf16_splitk", perr);
     p.mhc_sinkhorn_finalize = load_pipe(eng->device, eng->library, "dsv41_mhc_sinkhorn_finalize", perr);
+    p.mhc_expand_bf16_branch = load_pipe(eng->device, eng->library, "dsv41_mhc_expand_bf16_branch", perr);
     p.mhc_expand_dual_slice_bf16 = load_pipe(eng->device, eng->library, "dsv41_mhc_expand_dual_slice_bf16", perr);
     p.final_collapse_rms_norm = load_pipe(eng->device, eng->library, "dsv41_final_collapse_rms_norm", perr);
     p.f32_to_f16_flat = load_pipe(eng->device, eng->library, "dsv41_f32_to_f16_flat", perr);
@@ -2619,6 +2744,7 @@ dsv41_engine_t* dsv41_engine_create(
     p.mxfp8_gemm_f16x = load_pipe(eng->device, eng->library, "dsv41_mxfp8_gemm_f16x", perr);
     p.f32_gemm_tiled = load_pipe(eng->device, eng->library, "dsv41_f32_gemm_tiled", perr);
     p.rms_norm_rows = load_pipe(eng->device, eng->library, "dsv41_rms_norm_rows", perr);
+    p.rms_norm_rows_f16 = load_pipe(eng->device, eng->library, "dsv41_rms_norm_rows_f16", perr);
     p.rope_q_and_kv_append = load_pipe(eng->device, eng->library, "dsv41_rope_q_and_kv_append", perr);
     p.comp_save_pending = load_pipe(eng->device, eng->library, "dsv41_comp_save_pending", perr);
     p.comp_gather_pairs = load_pipe(eng->device, eng->library, "dsv41_comp_gather_pairs", perr);
@@ -2629,14 +2755,18 @@ dsv41_engine_t* dsv41_engine_create(
     p.indexer_topk512 = load_pipe(eng->device, eng->library, "dsv41_indexer_topk512", perr);
     p.sparse_mla_2kv_splitk = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_2kv_splitk", perr);
     p.sparse_mla_splitk_reduce_invrope = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_splitk_reduce_invrope", perr);
+    p.sparse_mla_splitk_reduce_invrope_f16 = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_splitk_reduce_invrope_f16", perr);
+    p.sparse_mla_swa_fused_f16 = load_pipe(eng->device, eng->library, "dsv41_sparse_mla_swa_fused_f16", perr);
     p.attn_oa_group_sparse_mxfp8 = load_pipe(eng->device, eng->library, "dsv41_attn_oa_group_sparse_mxfp8", perr);
     p.attn_oa_group_sparse_mxfp8_f16x = load_pipe(eng->device, eng->library, "dsv41_attn_oa_group_sparse_mxfp8_f16x", perr);
+    p.attn_oa_group_sparse_mxfp8_f16io = load_pipe(eng->device, eng->library, "dsv41_attn_oa_group_sparse_mxfp8_f16io", perr);
     p.moe_router_score_f32 = load_pipe(eng->device, eng->library, "dsv41_moe_router_score_f32", perr);
     p.moe_router_score_bf16 = load_pipe(eng->device, eng->library, "dsv41_moe_router_score_bf16", perr);
     p.moe_router_topk_dedup = load_pipe(eng->device, eng->library, "dsv41_moe_router_topk_dedup", perr);
     p.moe_routed_mxfp4_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_routed_mxfp4_gate_up_2d", perr);
     p.moe_shared_mxfp8_gate_up_2d = load_pipe(eng->device, eng->library, "dsv41_moe_shared_mxfp8_gate_up_2d", perr);
     p.moe_down_fused_slice_to_bf16 = load_pipe(eng->device, eng->library, "dsv41_moe_down_fused_slice_to_bf16", perr);
+    p.moe_down_fused_s1_to_bf16 = load_pipe(eng->device, eng->library, "dsv41_moe_down_fused_s1_to_bf16", perr);
     p.engram_gather_chunk_bf16 = load_pipe(eng->device, eng->library, "dsv41_engram_gather_chunk_bf16", perr);
     p.bf16_to_f32_flat = load_pipe(eng->device, eng->library, "dsv41_bf16_to_f32_flat", perr);
     p.engram_gate_and_fuse = load_pipe(eng->device, eng->library, "dsv41_engram_gate_and_fuse", perr);
@@ -2711,8 +2841,9 @@ dsv41_engine_t* dsv41_engine_create(
     a.attn_out = alloc_act(eng->device, size_t(B_max) * eng->plan.head_count * D * sizeof(float));
     a.oa_out = alloc_act(eng->device, size_t(B_max) * eng->plan.local_o_rank * sizeof(float));
 
-    a.rdma_send_s0 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
-    a.rdma_recv_s0 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
+    const size_t s0_elems = std::max<size_t>(size_t(B_max) * (H / 2u), size_t(H));
+    a.rdma_send_s0 = alloc_act(eng->device, s0_elems * sizeof(uint16_t));
+    a.rdma_recv_s0 = alloc_act(eng->device, s0_elems * sizeof(uint16_t));
     a.rdma_send_s1 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
     a.rdma_recv_s1 = alloc_act(eng->device, size_t(B_max) * (H / 2u) * sizeof(uint16_t));
     a.dummy_f32 = alloc_act(eng->device, 256u);

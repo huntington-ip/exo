@@ -136,7 +136,7 @@ class ExoBatchGenerator:
         )
         self._native_v41_engine = None
         if (
-            os.environ.get("EXO_NATIVE_MEGAKERNEL", "0") == "1"
+            os.environ.get("EXO_NATIVE_MEGAKERNEL", "1") != "0"
             and model_type_of(self.model) == "deepseek_v41"
         ):
             try:

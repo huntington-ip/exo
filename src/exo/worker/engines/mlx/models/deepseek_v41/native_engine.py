@@ -799,6 +799,9 @@ def build_native_v41_model_stub(engine: DSV41NativeBatchEngine) -> object:
             self.model_type = "deepseek_v41"
             self._native_v41_engine = native_engine
 
+        def __bool__(self) -> bool:
+            return True
+
         def close(self) -> None:
             if getattr(self, "_native_v41_engine", None) is not None:
                 self._native_v41_engine.close()
