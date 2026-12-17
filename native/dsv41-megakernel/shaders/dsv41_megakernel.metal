@@ -1325,8 +1325,8 @@ kernel void dsv41_mxfp8_gemm_f16x(
     return;
   }
 
-  for (uint s0 = 0; s0 < S; s0 += 4u) {
-    const uint s_cnt = min(4u, S - s0);
+  // Give the compiler a constant row count on short verification passes.
+  auto project = [&](uint s0, uint s_cnt) {
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     const device uint4* wq16 = reinterpret_cast<const device uint4*>(w_q + w_row_off);
     const device half4* xh0 = reinterpret_cast<const device half4*>(x + (s0 + 0u) * K);
@@ -1367,6 +1367,12 @@ kernel void dsv41_mxfp8_gemm_f16x(
       if (s_cnt > 2u) store_one(s0 + 2u, r2);
       if (s_cnt > 3u) store_one(s0 + 3u, r3);
     }
+  };
+  if (S == 2u) project(0u, 2u);
+  else if (S == 3u) project(0u, 3u);
+  else if (S == 4u) project(0u, 4u);
+  else {
+    for (uint s0 = 0; s0 < S; s0 += 4u) project(s0, min(4u, S - s0));
   }
 }
 
@@ -3565,6 +3571,36 @@ kernel void dsv41_moe_shared_mxfp8_gate_up_2d(
         if (simd_lane == 0) sh_act_out[size_t(s0 + si) * I_loc + i] = clamped_swiglu(gv, uv, args.swiglu_limit);
       };
       emit(0u, g0, u0); emit(1u, g1, u1); emit(2u, g2, u2); emit(3u, g3, u3); emit(4u, g4, u4);
+    } else if (s_cnt >= 2u && s_cnt <= 4u) {
+      auto short_gate = [&](uint count) {
+        float g[4] = {}, u[4] = {};
+        device const half* xb = x_norm_f16 + size_t(s0) * H;
+        for (uint bi = simd_lane; bi < n16; bi += 32u) {
+          // Keep the dot sums separate from the running totals, matching
+          // the generic loop even when Metal fast math is enabled.
+#pragma clang fp reassociate(off) contract(off)
+          uint4 q1 = w1r16[bi]; float sc1 = ue8m0_scale(s1r[bi >> 1]);
+          uint4 q3 = w3r16[bi]; float sc3 = ue8m0_scale(s3r[bi >> 1]);
+          float4 w10 = float4(fp8_to_half4(q1.x))*sc1, w11 = float4(fp8_to_half4(q1.y))*sc1,
+                 w12 = float4(fp8_to_half4(q1.z))*sc1, w13 = float4(fp8_to_half4(q1.w))*sc1;
+          float4 w30 = float4(fp8_to_half4(q3.x))*sc3, w31 = float4(fp8_to_half4(q3.y))*sc3,
+                 w32 = float4(fp8_to_half4(q3.z))*sc3, w33 = float4(fp8_to_half4(q3.w))*sc3;
+          uint k = bi << 4;
+          for (uint dr = 0; dr < count; ++dr) {
+            device const half4* p = reinterpret_cast<device const half4*>(xb + size_t(dr) * H + k);
+            float4 a=float4(p[0]),b=float4(p[1]),c=float4(p[2]),d=float4(p[3]);
+            g[dr] += dot(a,w10)+dot(b,w11)+dot(c,w12)+dot(d,w13);
+            u[dr] += dot(a,w30)+dot(b,w31)+dot(c,w32)+dot(d,w33);
+          }
+        }
+        for (uint dr = 0; dr < count; ++dr) {
+          float gv = simd_sum(g[dr]), uv = simd_sum(u[dr]);
+          if (simd_lane == 0) sh_act_out[size_t(s0 + dr) * I_loc + i] = clamped_swiglu(gv, uv, args.swiglu_limit);
+        }
+      };
+      if (s_cnt == 2u) short_gate(2u);
+      else if (s_cnt == 3u) short_gate(3u);
+      else short_gate(4u);
     } else {
       float g[8] = {0,0,0,0,0,0,0,0}, u[8] = {0,0,0,0,0,0,0,0};
       device const half* xb = x_norm_f16 + size_t(s0) * H;
@@ -4208,6 +4244,27 @@ kernel void dsv41_lm_head_logits_local(
   const uint H = args.hidden_size;
   const uint S = args.num_rows;
   device const ushort* wrow = lm_head_bf16 + size_t(v) * H;
+
+  // Keep short draft and verification projections in registers. Use
+  // the same four-element dots and lane order as the general path.
+  if (S > 0u && S <= 3u) {
+    float a0 = 0, a1 = 0, a2 = 0;
+    for (uint d = simd_lane * 4u; d + 3u < H; d += 128u) {
+      float4 w = bf16_to_f32_4(*reinterpret_cast<device const ushort4*>(wrow + d));
+      a0 += dot(*reinterpret_cast<device const float4*>(hidden_norm + d), w);
+      if (S > 1u) a1 += dot(*reinterpret_cast<device const float4*>(hidden_norm + H + d), w);
+      if (S > 2u) a2 += dot(*reinterpret_cast<device const float4*>(hidden_norm + 2u * H + d), w);
+    }
+    float r0 = simd_sum(a0);
+    float r1 = simd_sum(a1);
+    float r2 = simd_sum(a2);
+    if (simd_lane == 0u) {
+      logits_out[v] = r0;
+      if (S > 1u) logits_out[V + v] = r1;
+      if (S > 2u) logits_out[2u * V + v] = r2;
+    }
+    return;
+  }
 
   for (uint s0 = 0; s0 < S; s0 += 8u) {
     const uint s_cnt = min(8u, S - s0);

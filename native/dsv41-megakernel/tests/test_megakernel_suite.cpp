@@ -537,6 +537,20 @@ void test_single_stream_draft_width() {
   EXPECT_TRUE(prefix.keep(-0.25f));
   EXPECT_TRUE(!prefix.keep(-0.01f));
   EXPECT_TRUE(!prefix.keep(1.0f));
+  // The second-position threshold is cumulative. A wider threshold must
+  // never let the second token through if the first was discarded.
+  DraftPrefix wider{-0.8};
+  EXPECT_TRUE(wider.keep(-0.6f));
+  wider.minimum = -1.1;
+  EXPECT_TRUE(wider.keep(-0.4f));
+  DraftPrefix narrower{-0.8};
+  EXPECT_TRUE(narrower.keep(-0.3f));
+  narrower.minimum = -0.5;
+  EXPECT_TRUE(!narrower.keep(-0.3f));
+  DraftPrefix rejected{-0.8};
+  EXPECT_TRUE(!rejected.keep(-1.0f));
+  rejected.minimum = -1.5;
+  EXPECT_TRUE(!rejected.keep(-0.1f));
   DraftPrefix empty{-0.5};
   EXPECT_TRUE(!empty.keep(-1.f));
   auto propose = [](void*, uint32_t, int32_t, uint32_t count) {

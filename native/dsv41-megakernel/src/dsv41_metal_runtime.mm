@@ -611,6 +611,7 @@ struct dsv41_engine {
   uint32_t uma_wait_val = 0;
   bool use_uma_sync = true;
   double draft_min_score = 0;
+  double second_min_score = 0;
 
   MetalPipelines pipes{};
   dsv41::MetalModelWeights weights{};
@@ -2337,6 +2338,43 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
   const bool use_uma = need_rdma && eng->use_uma_sync && (S <= 16u);
   if (use_uma) reset_uma_mbox(eng);
 
+  // The first Markov input is the known anchor. Only later inputs
+  // depend on the preceding cross-rank argmax.
+  auto* prev_buf = static_cast<int32_t*>([eng->acts.dspark_prev_tokens contents]);
+  for (uint32_t b = 0; b < B; ++b) {
+    prev_buf[b] = anchors[b];
+    results[b].reserve(proposal_len);
+  }
+
+  KernelRunArgsHost margs = make_run_args(eng, 0, B);
+  const uint32_t mrank = ds.markov_rank;
+  auto encode_markov = [&](id<MTLCommandBuffer> cb, uint32_t step) {
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+    [enc setComputePipelineState:eng->pipes.dspark_markov_step_stage1];
+    [enc setBuffer:eng->acts.lm_logits_local offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.dspark_prev_tokens offset:0 atIndex:1];
+    [enc setBuffer:ds.markov_w1_bf16 offset:0 atIndex:2];
+    [enc setBuffer:ds.markov_w2_shard_bf16 offset:0 atIndex:3];
+    [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:4];
+    [enc setBytes:&B length:sizeof(B) atIndex:5];
+    [enc setBytes:&proposal_len length:sizeof(proposal_len) atIndex:6];
+    [enc setBytes:&step length:sizeof(step) atIndex:7];
+    [enc setBytes:&mrank length:sizeof(mrank) atIndex:8];
+    [enc setBytes:&margs length:sizeof(margs) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(B * 128u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
+    [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
+    [enc setBytes:&margs length:sizeof(margs) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc endEncoding];
+  };
+
   // 3. Run main_proj -> main_norm -> 3 DSpark Stages -> final_norm -> base_logits_local!
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
@@ -2606,20 +2644,15 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [enc endEncoding];
+    // A new serial encoder orders the first score reduction after the
+    // base logits, without a host completion wait and resubmission.
+    encode_markov(cb, 0u);
     [cb commit];
     drain_rdma_ops(eng, rdma_ops, S, dual_slice, use_uma, rdma_ms_accum);
     [cb waitUntilCompleted];
   }
 
-  // 4. Autoregressive 4-step Markov Bigram Head (base_logits + markov_w1[prev] @ markov_w2_shard.T)
-  auto* prev_buf = static_cast<int32_t*>([eng->acts.dspark_prev_tokens contents]);
-  for (uint32_t b = 0; b < B; ++b) {
-    prev_buf[b] = anchors[b];
-    results[b].reserve(proposal_len);
-  }
-
-  KernelRunArgsHost margs = make_run_args(eng, 0, B);
-  const uint32_t mrank = ds.markov_rank;
+  // 4. Resolve the already encoded first step, then score dependent steps.
   std::vector<int32_t> step_toks(B, 0);
   std::vector<float> step_lps(B, 0.0f);
 
@@ -2627,37 +2660,19 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
   // collectives on every rank even when no proposal is worth verifying.
   dsv41::sched::DraftPrefix prefix{B == 1 && plan.rank == 0 ? eng->draft_min_score : 0.0};
   for (uint32_t step = 0; step < proposal_len; ++step) {
-    @autoreleasepool {
-      id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-      [enc setComputePipelineState:eng->pipes.dspark_markov_step_stage1];
-      [enc setBuffer:eng->acts.lm_logits_local offset:0 atIndex:0];
-      [enc setBuffer:eng->acts.dspark_prev_tokens offset:0 atIndex:1];
-      [enc setBuffer:ds.markov_w1_bf16 offset:0 atIndex:2];
-      [enc setBuffer:ds.markov_w2_shard_bf16 offset:0 atIndex:3];
-      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:4];
-      [enc setBytes:&B length:sizeof(B) atIndex:5];
-      [enc setBytes:&proposal_len length:sizeof(proposal_len) atIndex:6];
-      [enc setBytes:&step length:sizeof(step) atIndex:7];
-      [enc setBytes:&mrank length:sizeof(mrank) atIndex:8];
-      [enc setBytes:&margs length:sizeof(margs) atIndex:9];
-      [enc dispatchThreadgroups:MTLSizeMake(B * 128u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-      [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
-      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
-      [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
-      [enc setBytes:&margs length:sizeof(margs) atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
+    if (step != 0u) {
+      @autoreleasepool {
+        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+        encode_markov(cb, step);
+        [cb commit];
+        [cb waitUntilCompleted];
+      }
     }
 
     reduce_global_argmax(eng, B, step_toks, step_lps);
+    if (B == 1 && plan.rank == 0) {
+      prefix.minimum = step == 1u ? eng->second_min_score : eng->draft_min_score;
+    }
     for (uint32_t b = 0; b < B; ++b) {
       if (B != 1 || prefix.keep(step_lps[b])) results[b].push_back(step_toks[b]);
       prev_buf[b] = step_toks[b];
@@ -2875,6 +2890,23 @@ dsv41_engine_t* dsv41_engine_create(
     }
     eng->draft_min_score = value;
   }
+  // Use a separate cumulative threshold for the second proposal only.
+  eng->second_min_score = eng->draft_min_score;
+#if DSV41_PROSE_PROFILE
+  if (eng->draft_min_score == -0.8) eng->second_min_score = -0.45;
+#endif
+  if (const char* score = std::getenv("DSV41_DSPARK_SECOND_SCORE")) {
+    char* end = nullptr;
+    const double value = std::strtod(score, &end);
+    if (end == score || *end || !std::isfinite(value) || value >= 0 || eng->draft_min_score == 0) {
+      write_err(err_buf, err_cap, "Second cutoff needs a negative first and second score");
+      return nullptr;
+    }
+    eng->second_min_score = value;
+  }
+  std::fprintf(stderr, "[dsv41-metal] DSpark rank=%u width=%u first=%.3f second=%.3f enabled=%u\n",
+               opts->rank, draft_block - 1u, eng->draft_min_score, eng->second_min_score,
+               unsigned(opts->enable_dspark));
   eng->opts = *opts;
   if (eng->opts.max_seq_len == 0) eng->opts.max_seq_len = 8192;
   if (eng->opts.max_batch_slots == 0) eng->opts.max_batch_slots = 4;

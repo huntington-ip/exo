@@ -93,14 +93,31 @@ out=$(mktemp -d)
 DSV41_PROSE_PROFILE=1 bash build.sh "$out"
 ```
 
-This profile uses two proposed tokens and a cumulative score cutoff of `-0.8`. It disables prompt lookup for all requests, including when the caller enables it. This choice can reduce throughput for repetitive text. It does not enable DSpark when the caller has disabled it.
+This profile proposes up to two tokens. It keeps the first when its score is at least `-0.8` and the second when their cumulative score is at least `-0.45`. It disables prompt lookup for all requests, including when the caller enables it. This choice can reduce throughput for repetitive text. It does not enable DSpark when the caller has disabled it.
 
-The Metal engine reads two optional runtime settings that override the corresponding build defaults. Set them consistently on all ranks.
+The Metal engine reads three optional runtime settings that override the corresponding build defaults. Set them consistently on all ranks.
 
 * `DSV41_DSPARK_WIDTH` sets the maximum number of proposed tokens from 1 to 4. The standard build defaults to 4. Verification also includes the anchor token. Use the engine's existing DSpark and prompt lookup switches to disable drafting entirely.
 * `DSV41_DSPARK_MIN_SCORE` sets a nonpositive cumulative threshold for a single DSpark stream. Zero disables the cutoff. A starting value for prose experiments is `-0.8`. Each Markov step scores its winning logit relative to the log-sum-exp of tile maxima. Rank zero verifies only the prefix whose running sum stays at or above the threshold. It may send just the anchor. All ranks still complete every Markov collective. This threshold does not apply to prompt lookup.
+* `DSV41_DSPARK_SECOND_SCORE` overrides only the second cumulative threshold. Both the first and second thresholds must be negative when this override is set. Without an override the second follows the first, except in a prose build with the first set to `-0.8`, where the second defaults to `-0.45`. A rejected prefix stays rejected. Subsequent positions use the first threshold again.
 
 For prose trials disable prompt lookup to isolate DSpark. The target model still verifies every proposed token. Varying verification length can change the output, including at temperature zero. Compare generated text as well as decode speed when selecting a setting.
+
+### Short projection checks
+
+Attention projections and shared expert gate/up use fixed row counts for two to four rows. The local vocabulary projection uses scalar accumulators for up to three rows. DSpark schedules the first Markov reduction after the base projection in the same Metal command buffer. Later steps wait for the preceding distributed result.
+
+The [six-node measurements](BENCHMARKS.md) include the cutoff comparison and the separate production smoke test. To check the projection kernels independently, run these commands from this directory on a Metal 3.2 Mac.
+
+```sh
+out=$(mktemp -d)
+git show 8e910ebd91610c91bd3216e583be5abbfd6ddb4a:native/dsv41-megakernel/shaders/dsv41_megakernel.metal > "$out/base.metal"
+xcrun clang++ -std=c++20 -O3 -fobjc-arc -Iinclude -framework Foundation -framework Metal \
+  tests/test_short_projections.mm -o "$out/check"
+"$out/check" "$out/base.metal" shaders/dsv41_megakernel.metal
+```
+
+The test compares all output bytes for seven projection shapes at 1–40 rows, including BF16 output. Each line gives the seed, shape, row count, baseline and candidate GPU times in microseconds, and byte count. Only the first three row counts have repeated timing trials. Buffer reuse favors cache hits.
 
 ### Reproducible single-stream verification
 
