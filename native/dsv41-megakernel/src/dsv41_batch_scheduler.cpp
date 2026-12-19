@@ -17,14 +17,16 @@ PldResult prompt_lookup_draft(
     uint32_t max_ngram) {
   PldResult res{};
   const size_t n = history.size();
-  if (n < min_ngram + 1 || max_draft == 0) return res;
+  if (min_ngram == 0 || n <= min_ngram || max_draft == 0) return res;
 
   const uint32_t hi = std::min<uint32_t>(max_ngram, static_cast<uint32_t>(n - 1));
   for (uint32_t k = hi; k >= min_ngram; --k) {
     const size_t suffix_start = n - k;
     // Search backwards so most recent matching code/JSON block wins first
-    if (suffix_start == 0) continue;
-    for (size_t pos = suffix_start - 1;; --pos) {
+    // A match needs at least one token before the current suffix begins.
+    // An overlapping match would underflow the unsigned available length.
+    if (suffix_start <= k) continue;
+    for (size_t pos = suffix_start - k - 1;; --pos) {
       bool match = true;
       for (uint32_t j = 0; j < k; ++j) {
         if (history[pos + j] != history[suffix_start + j]) {
@@ -145,7 +147,7 @@ int32_t ContinuousBatchScheduler::submit(const dsv41_slot_request_t& req) {
       s.top_p = req.top_p > 0.0f ? req.top_p : 1.0f;
       s.min_p = req.min_p;
       s.top_k = req.top_k;
-      s.rng_state = req.seed ? req.seed : 42ULL;
+      s.reset_rng(req.seed);
       s.eos_tokens.clear();
       if (req.eos_tokens && req.eos_count > 0) {
         for (uint32_t e = 0; e < req.eos_count; ++e) {
@@ -178,7 +180,7 @@ int32_t ContinuousBatchScheduler::submit_to_slot(
   s.top_p = req.top_p > 0.0f ? req.top_p : 1.0f;
   s.min_p = req.min_p;
   s.top_k = req.top_k;
-  s.rng_state = req.seed ? req.seed : 42ULL;
+  s.reset_rng(req.seed);
   s.eos_tokens.clear();
   if (req.eos_tokens && req.eos_count > 0) {
     for (uint32_t e = 0; e < req.eos_count; ++e) {
@@ -275,6 +277,9 @@ ScheduledBatch ContinuousBatchScheduler::plan_next_batch(
     if (s.active) ++active_decode_slots;
   }
   const bool batch_suppress_dspark = enable_adaptive_dspark_ && (active_decode_slots > 1u);
+  // Prompt lookup is cheap, but every proposed row delays all other streams
+  // during verification. Keep the adaptive four-user batch at one row per slot.
+  const bool batch_suppress_pld = enable_adaptive_dspark_ && active_decode_slots >= 4u;
 
   for (auto& s : slots_) {
     if (!s.active) continue;
@@ -283,15 +288,22 @@ ScheduledBatch ContinuousBatchScheduler::plan_next_batch(
     const uint32_t rem_new = (s.max_new_tokens > s.emitted_tokens)
                                  ? (s.max_new_tokens - s.emitted_tokens)
                                  : 1u;
-    const uint32_t max_draft_now = std::min<uint32_t>(
+    uint32_t max_draft_now = std::min<uint32_t>(
         row_budget - 1u,
         (rem_new > 1u) ? std::min<uint32_t>(kMaxDraftPerSlot, rem_new - 1u) : 0u);
+
+    // The target switches attention kernels for the entire batch at the
+    // sliding-window boundary. A future draft must not switch the anchor's
+    // attention early. History includes the unconsumed anchor.
+    if (s.history.size() <= kSlidingWindow) {
+      max_draft_now = std::min(max_draft_now, kSlidingWindow - uint32_t(s.history.size()));
+    }
 
     std::vector<int32_t> drafts;
     uint8_t src_kind = 0;  // 0=plain, 1=dspark, 2=pld
 
     // 1. Try zero-cost Prompt Lookup Decoding first (huge win for code edits & JSON)
-    if (enable_pld_ && max_draft_now >= 2u) {
+    if (enable_pld_ && !batch_suppress_pld && max_draft_now >= 2u) {
       auto pld = prompt_lookup_draft(s.history, max_draft_now);
       if (!pld.draft_tokens.empty()) {
         drafts = std::move(pld.draft_tokens);

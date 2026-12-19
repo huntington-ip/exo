@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <dispatch/dispatch.h>
 
 #include "dsv41_batch_scheduler.hpp"
 #include "dsv41_c_api.h"
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -342,7 +344,7 @@ struct SlotRuntimeState {
       token_history.resize(new_seq_pos);
     }
     // Ratio=2 (L2/L8/L14) -> csa_len = new_seq_pos / 2; Ratio=1 (L20) -> csa_len = new_seq_pos.
-    // Pending odd token (when new_seq_pos is odd) is STILL intact in pending_ring[(new_seq_pos-1)/2 & 7]!
+    // An odd next position needs the preceding even row in the pending ring.
     csa_len[0] = new_seq_pos / 2u;
     csa_len[1] = new_seq_pos / 2u;
     csa_len[2] = new_seq_pos / 2u;
@@ -534,7 +536,7 @@ struct MetalActivations {
   std::array<id<MTLBuffer>, 4> csa_kv_pools{};
   // 4 Indexer K pools (L2, L8, L14, L20): [max_slots, max_csa, 128] FP32
   std::array<id<MTLBuffer>, 4> csa_idx_k_pools{};
-  // 4 Ratio=2 pending odd-token ring buffers: [max_slots, 8, D=512] FP32
+  // 4 Ratio=2 pending pair buffers: [max_slots, kPendingPairs, D=512] FP32
   std::array<id<MTLBuffer>, 4> comp_pending_kv{};
   std::array<id<MTLBuffer>, 4> comp_pending_gate{};
   // Compressor & Indexer scratch buffers
@@ -608,6 +610,8 @@ struct dsv41_engine {
   uint32_t uma_sig_val = 0;
   uint32_t uma_wait_val = 0;
   bool use_uma_sync = true;
+  double draft_min_score = 0;
+  double second_min_score = 0;
 
   MetalPipelines pipes{};
   dsv41::MetalModelWeights weights{};
@@ -628,7 +632,6 @@ struct dsv41_engine {
   std::atomic<int64_t> last_gpu_ms{0};
   std::thread keepalive_thread;
   std::mutex mtx;
-  std::mt19937 rng{42};
 
   // Stats
   uint64_t total_steps = 0;
@@ -727,16 +730,21 @@ void gather_engram_host_pread(
     float* dst_f32) {
   constexpr uint32_t HD = dsv41::kEngramHeadDim;  // 256
   constexpr uint32_t SC = HD / 32u;               // 8
-  uint8_t qbuf[HD];
-  uint8_t sbuf[SC * 4u];
+
   const size_t s_elem_sz = (ew.host_s_dtype == dsv41::weights::TensorDType::F32) ? 4u :
                            (ew.host_s_dtype == dsv41::weights::TensorDType::BF16 ||
                             ew.host_s_dtype == dsv41::weights::TensorDType::F16) ? 2u : 1u;
 
-  for (uint32_t s = 0; s < S; ++s) {
-    for (uint32_t c = 0; c < cols; ++c) {
-      const int64_t gid = hash_ids[size_t(s) * cols + c];
-      float* out = dst_f32 + size_t(s) * cols * HD + size_t(c) * HD;
+  // Uncached weight and scale reads for 24 independent heads used to serialize
+  // on the decode thread. Bound outstanding I/O and join before GPU submission.
+  const size_t n = size_t(S) * cols;
+  const size_t workers = std::min<size_t>(n, 12);
+  dispatch_apply(workers, DISPATCH_APPLY_AUTO, ^(size_t worker) {
+    uint8_t qbuf[HD];
+    alignas(float) uint8_t sbuf[SC * 4u];
+    for (size_t idx = worker; idx < n; idx += workers) {
+      const int64_t gid = hash_ids[idx];
+      float* out = dst_f32 + idx * HD;
       if (gid < 0 || static_cast<uint64_t>(gid) >= ew.total_rows || ew.host_w_fd < 0) {
         std::memset(out, 0, HD * sizeof(float));
         continue;
@@ -773,7 +781,7 @@ void gather_engram_host_pread(
         out[d] = dsv41::quant::fp8_e4m3_to_f32(qbuf[d]) * scales[d >> 5];
       }
     }
-  }
+  });
 }
 
 // Zero-GPU-wired CPU-RAM sharded Engram gather -> BF16 (~2 us + ~19 us RDMA!)
@@ -1019,16 +1027,25 @@ void encode_moe_sublayer(
   [enc setBuffer:lw.exp_w3_s offset:0 atIndex:6];
   [enc setBuffer:eng->acts.exp_act offset:0 atIndex:7];
   [enc setBytes:&args length:sizeof(args) atIndex:8];
-  [enc dispatchThreadgroupsWithIndirectBuffer:eng->acts.dispatch_gate_up
-                         indirectBufferOffset:0
-                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  // The row-local router writes exactly S*K entries, including repeated
+  // experts across rows. Only deduplicated batches need an indirect grid.
+  if (S == 1u || (args.flags & dsv41::kRowLocalExperts)) {
+    const uint32_t entries = std::max(1u, S * std::min(args.top_k, 8u));
+    [enc dispatchThreadgroups:MTLSizeMake(entries, (I_loc + 1u) / 2u, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  } else {
+    [enc dispatchThreadgroupsWithIndirectBuffer:eng->acts.dispatch_gate_up
+                           indirectBufferOffset:0
+                          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  }
 
   gpu_barrier(enc);
 
-  // KERNEL 10B+11B FUSED: Zero-atomic S==1 fast path + Single Full-H RDMA for S==1 (Dual-Slice for S>1)!
+  // One full-width reduction for single-row and row-local expert dispatches.
   static const bool s_single_slice_s1 =
       (std::getenv("DSV41_SINGLE_SLICE_S1") == nullptr || std::atoi(std::getenv("DSV41_SINGLE_SLICE_S1")) != 0);
-  const bool single_full_h = (S == 1u) && s_single_slice_s1;
+  const bool single_full_h = (S == 1u && s_single_slice_s1) ||
+                             (args.flags & dsv41::kRowLocalExperts);
   id<MTLBuffer> dst_s0 = need_rdma ? eng->acts.rdma_send_s0 : eng->acts.rdma_recv_s0;
   id<MTLBuffer> dst_s1 = need_rdma ? eng->acts.rdma_send_s1 : eng->acts.rdma_recv_s1;
 
@@ -1047,7 +1064,7 @@ void encode_moe_sublayer(
     [enc setBuffer:lw.sh_w2_s offset:0 atIndex:7];
     [enc setBuffer:dst_s0 offset:0 atIndex:8];
     [enc setBytes:&args_full length:sizeof(args_full) atIndex:9];
-    [enc dispatchThreadgroups:MTLSizeMake((H + 31u) / 32u, 1, 1)
+    [enc dispatchThreadgroups:MTLSizeMake((H + 31u) / 32u, S, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     PendingRdmaOp op{};
@@ -1313,9 +1330,10 @@ MetalStepOutput run_metal_forward_batched(
     uint32_t S,
     float* out_full_logits = nullptr,
     bool record_slot_history = true,
-    bool compute_logits = true,
-    bool full_logits_last_row_only = false,
+    uint64_t logit_mask = ~uint64_t{0},
     bool gather_topk = false) {
+  const dsv41::LogitRows rows(S, out_full_logits ? ~uint64_t{0} : logit_mask);
+  const bool compute_logits = rows.count != 0;
   MetalStepOutput out;
   out.argmax_tokens.assign(S, 0);
   out.logprobs.assign(S, 0.0f);
@@ -1332,7 +1350,10 @@ MetalStepOutput run_metal_forward_batched(
   const bool dual_slice = (eng->opts.sync_mode == DSV41_SYNC_OVERLAP_DUAL_SLICE) && need_rdma;
   static const bool s_single_slice_s1 =
       (std::getenv("DSV41_SINGLE_SLICE_S1") == nullptr || std::atoi(std::getenv("DSV41_SINGLE_SLICE_S1")) != 0);
-  const bool single_full_h = (S == 1u) && s_single_slice_s1;
+  // Match the serial expert order and four-lane reduction for each
+  // verification row. Prefill and multi-user batches keep shared experts.
+  const bool row_local = dsv41::row_local_verify(S, rows.count, slot_ids);
+  const bool single_full_h = (S == 1u && s_single_slice_s1) || row_local;
   bool any_csa_pos = false;
   for (uint32_t i = 0; i < S; ++i) {
     if (seq_positions[i] >= cfg.sliding_window) any_csa_pos = true;
@@ -1505,6 +1526,7 @@ MetalStepOutput run_metal_forward_batched(
       id<MTLBuffer> inv_freq = use_yarn ? eng->weights.inv_freq_yarn : eng->weights.inv_freq_plain;
       KernelRunArgsHost args = make_run_args(eng, l, S);
       if (has_csa2) args.flags |= 16u;
+      if (row_local) args.flags |= dsv41::kRowLocalExperts;
 
       // Capture streams.mean(axis=2) BEFORE layers {37, 38, 39} for 3-stage DSpark!
       if (l >= 37u && l <= 39u) {
@@ -1782,7 +1804,7 @@ MetalStepOutput run_metal_forward_batched(
       }
 
       // ==== LIGHTNING INDEXER + TOP-512 SELECTION (Layers 2, 8, 14, 20, 24, 28, 32, 36) ====
-      if (has_csa2 && lw.has_indexer && kv_src >= 0) {
+      if (any_csa_pos && has_csa2 && lw.has_indexer && kv_src >= 0) {
         const uint32_t kvs = static_cast<uint32_t>(kv_src);
         const uint32_t idx_dim = cfg.index_n_heads * cfg.index_head_dim;  // 4096
 
@@ -1839,18 +1861,18 @@ MetalStepOutput run_metal_forward_batched(
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
           gpu_barrier(enc);
-        }
 
-        // Top-512 selection (fast path for valid_csa <= 512 writes [0..valid_csa-1] directly!)
-        [enc setComputePipelineState:eng->pipes.indexer_topk512];
-        [enc setBuffer:eng->acts.idx_scores offset:0 atIndex:0];
-        [enc setBuffer:eng->acts.row_meta offset:0 atIndex:1];
-        [enc setBuffer:eng->acts.csa_topk offset:0 atIndex:2];
-        [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:3];
-        [enc setBytes:&args length:sizeof(args) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        gpu_barrier(enc);
+          // Short rows address compressed keys directly in split-K attention.
+          [enc setComputePipelineState:eng->pipes.indexer_topk512];
+          [enc setBuffer:eng->acts.idx_scores offset:0 atIndex:0];
+          [enc setBuffer:eng->acts.row_meta offset:0 atIndex:1];
+          [enc setBuffer:eng->acts.csa_topk offset:0 atIndex:2];
+          [enc setBytes:&max_csa length:sizeof(max_csa) atIndex:3];
+          [enc setBytes:&args length:sizeof(args) atIndex:4];
+          [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          gpu_barrier(enc);
+        }
       }
 
       // KERNEL 7: Fused Single-Pass SWA MLA -> FP16 (or Dual-KV Split-K + FP16 Reduce when CSA active!)
@@ -2023,14 +2045,15 @@ MetalStepOutput run_metal_forward_batched(
 
     // KERNEL 2C + 13A + 13B: Final Collapse RMSNorm + 128-TG Vocab-Sharded LM Head!
     if (compute_logits) {
-      KernelRunArgsHost args_end = make_run_args(eng, L - 1u, S);
+      KernelRunArgsHost args_end = make_run_args(eng, L - 1u, rows.count);
       [enc setComputePipelineState:eng->pipes.final_collapse_rms_norm];
+      [enc setBytes:rows.ids length:rows.count * sizeof(uint32_t) atIndex:5];
       [enc setBuffer:cur_streams offset:0 atIndex:0];
       [enc setBuffer:eng->acts.cur_pre offset:0 atIndex:1];
       [enc setBuffer:eng->weights.final_norm offset:0 atIndex:2];
       [enc setBuffer:eng->acts.x_norm offset:0 atIndex:3];
       [enc setBytes:&args_end length:sizeof(args_end) atIndex:4];
-      [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+      [enc dispatchThreadgroups:MTLSizeMake(rows.count, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
       gpu_barrier(enc);
@@ -2051,7 +2074,7 @@ MetalStepOutput run_metal_forward_batched(
         [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
         [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
         [enc setBytes:&args_end length:sizeof(args_end) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(rows.count, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
       }
 
@@ -2117,18 +2140,22 @@ MetalStepOutput run_metal_forward_batched(
   }
 
   if (compute_logits && !gather_topk) {
-    reduce_global_argmax(eng, S, out.argmax_tokens, out.logprobs);
+    reduce_global_argmax(eng, rows.count, out.argmax_tokens, out.logprobs);
+    // Reverse scatter avoids overwriting unread compact results (ids[k] >= k).
+    for (uint32_t k = rows.count; k-- > 0;) {
+      out.argmax_tokens[rows.ids[k]] = out.argmax_tokens[k];
+      out.logprobs[rows.ids[k]] = out.logprobs[k];
+    }
   } else if (compute_logits && gather_topk) {
     const auto* local_l = static_cast<const float*>([eng->acts.lm_logits_local contents]);
     const uint32_t vc = plan.vocab_count;
     const uint32_t vs = plan.vocab_start;
-    const uint32_t s_begin = (full_logits_last_row_only && S > 0u) ? (S - 1u) : 0u;
-    const uint32_t s_cnt = S - s_begin;
+    const uint32_t s_cnt = rows.count;
     std::vector<TopKLogitEntry> local_topk(size_t(s_cnt) * kLocalSampleTopK, {-INFINITY, 0});
     std::vector<TopKLogitEntry> cands;
     cands.reserve(256);
     for (uint32_t k = 0; k < s_cnt; ++k) {
-      const float* row_l = local_l + size_t(s_begin + k) * vc;
+      const float* row_l = local_l + size_t(k) * vc;
       float lmax = -INFINITY;
       for (uint32_t v = 0; v < vc; ++v) {
         if (row_l[v] > lmax) lmax = row_l[v];
@@ -2159,7 +2186,7 @@ MetalStepOutput run_metal_forward_batched(
       eng->transport->all_gather(
           local_topk.data(), gathered.data(), local_topk.size() * sizeof(TopKLogitEntry));
       for (uint32_t k = 0; k < s_cnt; ++k) {
-        TopKLogitEntry* dst = out.topk_merged.data() + size_t(s_begin + k) * out.topk_stride;
+        TopKLogitEntry* dst = out.topk_merged.data() + size_t(rows.ids[k]) * out.topk_stride;
         for (uint32_t r = 0; r < ws; ++r) {
           std::memcpy(dst + size_t(r) * kLocalSampleTopK,
                       gathered.data() + (size_t(r) * s_cnt + k) * kLocalSampleTopK,
@@ -2168,13 +2195,13 @@ MetalStepOutput run_metal_forward_batched(
       }
     } else {
       for (uint32_t k = 0; k < s_cnt; ++k) {
-        std::memcpy(out.topk_merged.data() + size_t(s_begin + k) * out.topk_stride,
+        std::memcpy(out.topk_merged.data() + size_t(rows.ids[k]) * out.topk_stride,
                     local_topk.data() + size_t(k) * kLocalSampleTopK,
                     size_t(kLocalSampleTopK) * sizeof(TopKLogitEntry));
       }
     }
     for (uint32_t k = 0; k < s_cnt; ++k) {
-      const uint32_t row = s_begin + k;
+      const uint32_t row = rows.ids[k];
       const TopKLogitEntry* entries = out.topk_merged.data() + size_t(row) * out.topk_stride;
       float gmax = -INFINITY;
       int32_t best = 0;
@@ -2194,7 +2221,7 @@ MetalStepOutput run_metal_forward_batched(
   if (compute_logits && out_full_logits != nullptr) {
     const auto* local_l = static_cast<const float*>([eng->acts.lm_logits_local contents]);
     const uint32_t V = cfg.vocab_size;
-    const uint32_t s_begin = (full_logits_last_row_only && S > 0u) ? (S - 1u) : 0u;
+    const uint32_t s_begin = 0;
     const uint32_t s_cnt = S - s_begin;
     if (plan.world_size > 1 && eng->transport) {
       const uint32_t max_v = (V + plan.world_size - 1u) / plan.world_size;
@@ -2310,6 +2337,43 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
   double rdma_ms_accum = 0.0;
   const bool use_uma = need_rdma && eng->use_uma_sync && (S <= 16u);
   if (use_uma) reset_uma_mbox(eng);
+
+  // The first Markov input is the known anchor. Only later inputs
+  // depend on the preceding cross-rank argmax.
+  auto* prev_buf = static_cast<int32_t*>([eng->acts.dspark_prev_tokens contents]);
+  for (uint32_t b = 0; b < B; ++b) {
+    prev_buf[b] = anchors[b];
+    results[b].reserve(proposal_len);
+  }
+
+  KernelRunArgsHost margs = make_run_args(eng, 0, B);
+  const uint32_t mrank = ds.markov_rank;
+  auto encode_markov = [&](id<MTLCommandBuffer> cb, uint32_t step) {
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+    [enc setComputePipelineState:eng->pipes.dspark_markov_step_stage1];
+    [enc setBuffer:eng->acts.lm_logits_local offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.dspark_prev_tokens offset:0 atIndex:1];
+    [enc setBuffer:ds.markov_w1_bf16 offset:0 atIndex:2];
+    [enc setBuffer:ds.markov_w2_shard_bf16 offset:0 atIndex:3];
+    [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:4];
+    [enc setBytes:&B length:sizeof(B) atIndex:5];
+    [enc setBytes:&proposal_len length:sizeof(proposal_len) atIndex:6];
+    [enc setBytes:&step length:sizeof(step) atIndex:7];
+    [enc setBytes:&mrank length:sizeof(mrank) atIndex:8];
+    [enc setBytes:&margs length:sizeof(margs) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(B * 128u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
+    [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
+    [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
+    [enc setBytes:&margs length:sizeof(margs) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc endEncoding];
+  };
 
   // 3. Run main_proj -> main_norm -> 3 DSpark Stages -> final_norm -> base_logits_local!
   @autoreleasepool {
@@ -2557,6 +2621,8 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
       encode_moe_sublayer(eng, cb, enc, lw, cur_streams, nxt_streams, dargs, need_rdma, dual_slice, use_uma, rdma_ops);
     }
 
+    const dsv41::LogitRows draft_rows(S);
+    [enc setBytes:draft_rows.ids length:S * sizeof(uint32_t) atIndex:5];
     // Final DSpark norm (mtp.2.norm) + local base logits [B * proposal_len, vocab_local] ONCE!
     [enc setComputePipelineState:eng->pipes.final_collapse_rms_norm];
     [enc setBuffer:cur_streams offset:0 atIndex:0];
@@ -2578,57 +2644,37 @@ std::vector<std::vector<int32_t>> run_metal_dspark_draft_batched(
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     [enc endEncoding];
+    // A new serial encoder orders the first score reduction after the
+    // base logits, without a host completion wait and resubmission.
+    encode_markov(cb, 0u);
     [cb commit];
     drain_rdma_ops(eng, rdma_ops, S, dual_slice, use_uma, rdma_ms_accum);
     [cb waitUntilCompleted];
   }
 
-  // 4. Autoregressive 4-step Markov Bigram Head (base_logits + markov_w1[prev] @ markov_w2_shard.T)
-  auto* prev_buf = static_cast<int32_t*>([eng->acts.dspark_prev_tokens contents]);
-  for (uint32_t b = 0; b < B; ++b) {
-    prev_buf[b] = anchors[b];
-    results[b].reserve(proposal_len);
-  }
-
-  KernelRunArgsHost margs = make_run_args(eng, 0, B);
-  const uint32_t mrank = ds.markov_rank;
+  // 4. Resolve the already encoded first step, then score dependent steps.
   std::vector<int32_t> step_toks(B, 0);
   std::vector<float> step_lps(B, 0.0f);
 
+  // Only rank zero chooses the prefix to verify. Complete all Markov
+  // collectives on every rank even when no proposal is worth verifying.
+  dsv41::sched::DraftPrefix prefix{B == 1 && plan.rank == 0 ? eng->draft_min_score : 0.0};
   for (uint32_t step = 0; step < proposal_len; ++step) {
-    @autoreleasepool {
-      id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-      [enc setComputePipelineState:eng->pipes.dspark_markov_step_stage1];
-      [enc setBuffer:eng->acts.lm_logits_local offset:0 atIndex:0];
-      [enc setBuffer:eng->acts.dspark_prev_tokens offset:0 atIndex:1];
-      [enc setBuffer:ds.markov_w1_bf16 offset:0 atIndex:2];
-      [enc setBuffer:ds.markov_w2_shard_bf16 offset:0 atIndex:3];
-      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:4];
-      [enc setBytes:&B length:sizeof(B) atIndex:5];
-      [enc setBytes:&proposal_len length:sizeof(proposal_len) atIndex:6];
-      [enc setBytes:&step length:sizeof(step) atIndex:7];
-      [enc setBytes:&mrank length:sizeof(mrank) atIndex:8];
-      [enc setBytes:&margs length:sizeof(margs) atIndex:9];
-      [enc dispatchThreadgroups:MTLSizeMake(B * 128u, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-      [enc setComputePipelineState:eng->pipes.lm_head_vocab_reduce_stage2];
-      [enc setBuffer:eng->acts.lm_partials offset:0 atIndex:0];
-      [enc setBuffer:eng->acts.lm_summary offset:0 atIndex:1];
-      [enc setBytes:&margs length:sizeof(margs) atIndex:2];
-      [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
+    if (step != 0u) {
+      @autoreleasepool {
+        id<MTLCommandBuffer> cb = [eng->queue commandBufferWithUnretainedReferences];
+        encode_markov(cb, step);
+        [cb commit];
+        [cb waitUntilCompleted];
+      }
     }
 
     reduce_global_argmax(eng, B, step_toks, step_lps);
+    if (B == 1 && plan.rank == 0) {
+      prefix.minimum = step == 1u ? eng->second_min_score : eng->draft_min_score;
+    }
     for (uint32_t b = 0; b < B; ++b) {
-      results[b].push_back(step_toks[b]);
+      if (B != 1 || prefix.keep(step_lps[b])) results[b].push_back(step_toks[b]);
       prev_buf[b] = step_toks[b];
     }
   }
@@ -2816,7 +2862,51 @@ dsv41_engine_t* dsv41_engine_create(
     return nullptr;
   }
 
+#if DSV41_PROSE_PROFILE
+  uint32_t draft_block = 3u;  // Target anchor plus two proposals.
+  constexpr bool allow_prompt_lookup = false;
+#else
+  uint32_t draft_block = dsv41::kDsparkBlockSize;
+  constexpr bool allow_prompt_lookup = true;
+#endif
+  if (const char* width = std::getenv("DSV41_DSPARK_WIDTH")) {
+    if (width[0] < '1' || width[0] > '4' || width[1] != '\0') {
+      write_err(err_buf, err_cap, "DSV41_DSPARK_WIDTH must be 1, 2, 3 or 4");
+      return nullptr;
+    }
+    // The scheduler counts the target anchor as part of the block.
+    draft_block = 1u + uint32_t(width[0] - '0');
+  }
   auto eng = std::make_unique<dsv41_engine>();
+#if DSV41_PROSE_PROFILE
+  eng->draft_min_score = -0.8;
+#endif
+  if (const char* score = std::getenv("DSV41_DSPARK_MIN_SCORE")) {
+    char* end = nullptr;
+    const double value = std::strtod(score, &end);
+    if (end == score || *end || !std::isfinite(value) || value > 0) {
+      write_err(err_buf, err_cap, "DSV41_DSPARK_MIN_SCORE must be finite and nonpositive");
+      return nullptr;
+    }
+    eng->draft_min_score = value;
+  }
+  // Use a separate cumulative threshold for the second proposal only.
+  eng->second_min_score = eng->draft_min_score;
+#if DSV41_PROSE_PROFILE
+  if (eng->draft_min_score == -0.8) eng->second_min_score = -0.45;
+#endif
+  if (const char* score = std::getenv("DSV41_DSPARK_SECOND_SCORE")) {
+    char* end = nullptr;
+    const double value = std::strtod(score, &end);
+    if (end == score || *end || !std::isfinite(value) || value >= 0 || eng->draft_min_score == 0) {
+      write_err(err_buf, err_cap, "Second cutoff needs a negative first and second score");
+      return nullptr;
+    }
+    eng->second_min_score = value;
+  }
+  std::fprintf(stderr, "[dsv41-metal] DSpark rank=%u width=%u first=%.3f second=%.3f enabled=%u\n",
+               opts->rank, draft_block - 1u, eng->draft_min_score, eng->second_min_score,
+               unsigned(opts->enable_dspark));
   eng->opts = *opts;
   if (eng->opts.max_seq_len == 0) eng->opts.max_seq_len = 8192;
   if (eng->opts.max_batch_slots == 0) eng->opts.max_batch_slots = 4;
@@ -3042,7 +3132,7 @@ dsv41_engine_t* dsv41_engine_create(
     // 4 CSA Compressed KV + Indexer K pools + Ratio=2 Pending Rings
     const size_t csa_kv_bytes = size_t(S_slots) * eng->max_csa * D * sizeof(float);
     const size_t csa_k_bytes = size_t(S_slots) * eng->max_csa * eng->cfg.index_head_dim * sizeof(float);
-    const size_t pend_bytes = size_t(S_slots) * 8u * D * sizeof(float);
+    const size_t pend_bytes = size_t(S_slots) * dsv41::kPendingPairs * D * sizeof(float);
     for (uint32_t kvs = 0; kvs < 4u; ++kvs) {
       a.csa_kv_pools[kvs] = alloc_act(eng->device, csa_kv_bytes);
       a.csa_idx_k_pools[kvs] = alloc_act(eng->device, csa_k_bytes);
@@ -3133,9 +3223,9 @@ dsv41_engine_t* dsv41_engine_create(
   eng->scheduler = std::make_unique<dsv41::sched::ContinuousBatchScheduler>(
       eng->cfg.max_batch_slots,
       opts->enable_dspark != 0 && eng->weights.dspark.present,
-      opts->enable_pld != 0,
+      allow_prompt_lookup && opts->enable_pld != 0,
       opts->enable_adaptive_dspark != 0,
-      dsv41::kDsparkBlockSize);
+      draft_block);
 
   // Background 800ms GPU residency keepalive: keeps IOGPU's 2-second idle unwiring collector
   // from evicting our 82.6 GiB MTLResidencySet between chat turns (<0.01% GPU overhead)!
@@ -3370,14 +3460,10 @@ int32_t dsv41_step_batch(
         const uint32_t B = std::min<uint32_t>(pkt.draft_num_slots ? pkt.draft_num_slots : pkt.num_rows, 8u);
         const uint32_t prop_len = std::max<uint32_t>(1u, std::min<uint32_t>(pkt.draft_proposal_len, 8u));
         run_metal_dspark_draft_batched(engine, pkt.draft_slot_ids, pkt.draft_anchors, B, prop_len);
-      } else if (pkt.cmd == 1u && pkt.num_rows > 0u) {
-        const uint32_t S = std::min<uint32_t>(pkt.num_rows, engine->max_rows_per_step);
-        const bool w_need_sampling = (pkt.flags & 1u) != 0u;
-        const bool w_compute_logits = (pkt.flags & 2u) == 0u;
-        const bool w_last_row_only = (pkt.flags & 4u) != 0u;
-        run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions, S,
-                                  nullptr, true, w_compute_logits, w_last_row_only,
-                                  w_compute_logits && w_need_sampling);
+      } else if (pkt.cmd == 7u && pkt.num_rows > 0u) {
+        run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions,
+                                  std::min(pkt.num_rows, engine->max_rows_per_step),
+                                  nullptr, true, pkt.logit_mask, (pkt.flags & 1u) != 0u);
       } else if (pkt.cmd == 3u) {
         const uint32_t sid = pkt.reset_slot_id & 7u;
         if (pkt.rollback_seq_lens[0] > 0u) engine->slots[sid].reuse_prefix(pkt.rollback_seq_lens[0]);
@@ -3427,30 +3513,23 @@ int32_t dsv41_step_batch(
   }
 
   // Check if any slot emits a token this step, and whether non-greedy sampling is needed
-  bool any_emits = false;
+  uint64_t logit_mask = 0;
   bool need_sampling = false;
-  bool is_single_prefill_final = false;
   for (size_t bi = 0; bi < batch.active_slot_ids.size(); ++bi) {
-    const uint32_t sid = batch.active_slot_ids[bi];
-    const auto& slot_ref = engine->scheduler->slot(sid);
-    const bool emits_this_step =
-        slot_ref.prefilled || (slot_ref.prefill_cursor + batch.row_counts[bi] >= slot_ref.prompt_len);
-    if (emits_this_step) {
-      any_emits = true;
-      if (slot_ref.temperature > 1e-6f) need_sampling = true;
-      if (!slot_ref.prefilled && batch.active_slot_ids.size() == 1u) {
-        is_single_prefill_final = true;
-      }
-    }
+    const auto& slot = engine->scheduler->slot(batch.active_slot_ids[bi]);
+    const uint32_t count = batch.row_counts[bi];
+    const auto mask = dsv41::slot_logit_mask(batch.row_offsets[bi], count, slot.prefilled,
+                                            slot.prefill_cursor + count >= slot.prompt_len);
+    logit_mask |= mask;
+    if (mask && slot.temperature > 1e-6f) need_sampling = true;
   }
-  const bool compute_logits = any_emits;
-  const bool last_row_only = is_single_prefill_final && need_sampling;
 
   if (engine->plan.world_size > 1 && engine->plan.rank == 0) {
     dsv41::StepControlPacket pkt{};
-    pkt.cmd = 1u;
+    pkt.cmd = 7u;
     pkt.num_rows = S;
-    pkt.flags = (need_sampling ? 1u : 0u) | (compute_logits ? 0u : 2u) | (last_row_only ? 4u : 0u);
+    pkt.flags = need_sampling ? 1u : 0u;
+    pkt.logit_mask = logit_mask;
     for (uint32_t i = 0; i < S; ++i) {
       pkt.tokens[i] = batch.tokens[i];
       pkt.slot_ids[i] = batch.slot_ids[i];
@@ -3461,10 +3540,10 @@ int32_t dsv41_step_batch(
 
   auto res = run_metal_forward_batched(
       engine, batch.tokens.data(), batch.slot_ids.data(), pos_ids.data(), S,
-      nullptr, true, compute_logits, last_row_only, compute_logits && need_sampling);
+      nullptr, true, logit_mask, need_sampling);
 
   // Apply temperature/top_p/min_p/top_k sampling directly over distributed Top-K candidates (~3 us!)
-  if (compute_logits && need_sampling && res.topk_stride > 0u) {
+  if (need_sampling && res.topk_stride > 0u) {
     for (size_t bi = 0; bi < batch.active_slot_ids.size(); ++bi) {
       const uint32_t sid = batch.active_slot_ids[bi];
       const auto& slot_ref = engine->scheduler->slot(sid);
@@ -3481,21 +3560,19 @@ int32_t dsv41_step_batch(
               slot_ref.top_p,
               slot_ref.min_p,
               slot_ref.top_k,
-              engine->rng);
+              engine->scheduler->sampler_rng(sid));
         }
         continue;
       }
-      for (uint32_t j = 0; j < cnt; ++j) {
-        const uint32_t row = off + j;
-        res.argmax_tokens[row] = sample_from_topk(
-            res.topk_merged.data() + size_t(row) * res.topk_stride,
-            res.topk_stride,
-            slot_ref.temperature,
-            slot_ref.top_p,
-            slot_ref.min_p,
-            slot_ref.top_k,
-            engine->rng);
-      }
+      dsv41::sched::sample_verified_prefix(batch.drafted_tokens[bi], slot_ref.eos_tokens,
+          [&](uint32_t j) {
+            const uint32_t row = off + j;
+            res.argmax_tokens[row] = sample_from_topk(
+                res.topk_merged.data() + size_t(row) * res.topk_stride,
+                res.topk_stride, slot_ref.temperature, slot_ref.top_p,
+                slot_ref.min_p, slot_ref.top_k, engine->scheduler->sampler_rng(sid));
+            return res.argmax_tokens[row];
+          });
     }
   }
 
@@ -3729,7 +3806,11 @@ int32_t dsv41_worker_loop(dsv41_engine_t* engine) {
     if (pkt.cmd == 4u) {
       break;
     }
-    if (pkt.cmd == 1u && pkt.num_rows > 0u) {
+    if (pkt.cmd == 7u && pkt.num_rows > 0u) {
+      run_metal_forward_batched(engine, pkt.tokens, pkt.slot_ids, pkt.seq_positions,
+                                std::min(pkt.num_rows, engine->max_rows_per_step),
+                                nullptr, true, pkt.logit_mask, (pkt.flags & 1u) != 0u);
+    } else if (pkt.cmd == 1u && pkt.num_rows > 0u) {
       const uint32_t S = std::min<uint32_t>(pkt.num_rows, engine->max_rows_per_step);
       std::vector<float> tmp_logits;
       if (pkt.flags & 1u) tmp_logits.resize(size_t(S) * engine->cfg.vocab_size);

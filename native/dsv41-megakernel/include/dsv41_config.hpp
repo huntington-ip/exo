@@ -367,7 +367,7 @@ static_assert(sizeof(KernelRunArgs) == 112, "KernelRunArgs must be 112 bytes");
 // Enables ZERO-Python 6-Mac distributed serving where only Rank 0 runs HTTP/SSE + scheduler!
 struct alignas(64) StepControlPacket {
   uint32_t magic = 0xD541C0DEu;
-  uint32_t cmd = 0;  // 0=noop, 1=forward_step, 2=dspark_draft, 3=reset_slot, 4=shutdown, 5=rollback+emit, 6=empty_batch
+  uint32_t cmd = 0;  // 0=noop, 1=forward_step, 2=dspark_draft, 3=reset_slot, 4=shutdown, 5=rollback+emit, 6=empty_batch, 7=scheduled forward
   uint32_t num_rows = 0;
   uint32_t num_rollbacks = 0;
   uint32_t reset_slot_id = 0;
@@ -383,6 +383,45 @@ struct alignas(64) StepControlPacket {
   uint32_t draft_slot_ids[kMaxBatchSlots]{};
   int32_t draft_anchors[kMaxBatchSlots]{};
   uint32_t draft_ctx_counts[kMaxBatchSlots]{};
+  // cmd 7 only. Bit i selects input row i for the LM head. flags bit 0 selects top-K.
+  uint64_t logit_mask = 0;
+};
+
+static_assert(sizeof(StepControlPacket) == 704);
+static_assert(kMaxVerifyRows <= 64);
+
+inline uint64_t slot_logit_mask(uint32_t offset, uint32_t count, bool decoding,
+                                bool finishes_prompt) {
+  if (!count || (!decoding && !finishes_prompt)) return 0;
+  if (!decoding) return uint64_t{1} << (offset + count - 1);
+  return (~uint64_t{0} >> (64 - count)) << offset;
+}
+
+// A chunk may close a previous pair and write 20 new even positions
+// before the previous pair is read. Keep all of them distinct.
+inline constexpr uint32_t kPendingPairs = 32;
+static_assert(kPendingPairs > (kMaxVerifyRows + 1) / 2);
+static_assert((kPendingPairs & (kPendingPairs - 1)) == 0);
+
+inline constexpr uint32_t kRowLocalExperts = 1u << 8;
+
+// All ranks derive the same dispatch from the scheduled row mask and slots.
+// The Metal router has eight SIMD groups, one per row in this mode.
+inline bool row_local_verify(uint32_t n, uint32_t scored, const uint32_t* slots) {
+  if (n < 2 || n > 8 || scored != n) return false;
+  for (uint32_t i = 1; i < n; ++i)
+    if (slots[i] != slots[0]) return false;
+  return true;
+}
+
+// Dense GPU output index -> original scheduler row. Verification needs every proposal.
+struct LogitRows {
+  uint32_t ids[kMaxVerifyRows];
+  uint32_t count = 0;
+  explicit LogitRows(uint32_t rows, uint64_t mask = ~uint64_t{0}) {
+    for (uint32_t i = 0; i < rows; ++i)
+      if ((mask >> i) & 1u) ids[count++] = i;
+  }
 };
 
 // Exact YaRN & Plain RoPE inverse frequency table matching model.py::rope_periods() bit-for-bit!

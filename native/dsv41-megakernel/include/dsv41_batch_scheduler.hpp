@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <random>
 #include <unordered_set>
 #include <vector>
 
@@ -30,10 +31,23 @@ PldResult prompt_lookup_draft(
 
 // ============================================================================
 // Adaptive DSpark Controller (mirrors ds4-v41-m3ultra PUBLIC_CONTROLLER)
-// Measures serial vs drafted cost per slot; backs off (16->32->64->128) on
-// low-acceptance prose so plain decode NEVER loses speed, while keeping full
-// DSpark speed on coding/JSON/reasoning!
+// Measure serial and drafted costs per slot and back off after low acceptance.
 // ============================================================================
+
+// Markov scores normalize the winning token against per-tile maxima. This
+// measures concentration, not the probability of target acceptance.
+struct DraftPrefix {
+  double minimum;
+  double score = 0;
+  bool stopped = false;
+
+  bool keep(float log_score) noexcept {
+    if (minimum == 0) return true;  // Default: verify the full draft.
+    score += log_score;
+    if (!std::isfinite(score) || score < minimum) stopped = true;
+    return !stopped;
+  }
+};
 
 class AdaptiveDsparkController {
  public:
@@ -79,12 +93,33 @@ struct BatchSlot {
   float top_p = 1.0f;
   float min_p = 0.05f;
   int32_t top_k = 0;
-  uint64_t rng_state = 42;
+  std::mt19937 rng{42};
+  void reset_rng(uint64_t seed) {
+    // Retain the original first draw for the default seed.
+    if (seed >> 32) {
+      std::seed_seq words{uint32_t(seed), uint32_t(seed >> 32)};
+      rng.seed(words);
+    } else {
+      rng.seed(seed ? uint32_t(seed) : 42u);
+    }
+  }
   std::unordered_set<int32_t> eos_tokens;
 
   int32_t pending_anchor_token = 0;
   AdaptiveDsparkController dspark_ctrl;
 };
+
+// Only draw samples that commit_batch can consume. The correction token
+// replaces the first rejected proposal. A full match earns one bonus draw.
+template <class Sample>
+void sample_verified_prefix(const std::vector<int32_t>& draft,
+                            const std::unordered_set<int32_t>& eos,
+                            Sample sample) {
+  for (uint32_t j = 0; ; ++j) {
+    const int32_t token = sample(j);
+    if (j == draft.size() || token != draft[j] || eos.count(token)) return;
+  }
+}
 
 struct ScheduledBatch {
   // Flattened rows across all active slots for ONE fused megakernel pass
@@ -140,6 +175,7 @@ class ContinuousBatchScheduler {
       const std::vector<float>& verified_logprobs,
       double round_ms);
 
+  std::mt19937& sampler_rng(uint32_t idx) { return slots_.at(idx).rng; }
   const BatchSlot& slot(uint32_t idx) const { return slots_.at(idx); }
   BatchSlot& slot_mut(uint32_t idx) { return slots_.at(idx); }
 

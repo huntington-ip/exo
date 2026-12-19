@@ -59,6 +59,10 @@ if [[ "$OS" == "Darwin" ]]; then
   fi
 
   # Optional: compile & link battle-tested JACCL-Fast TB5 RDMA UC + NEON directly into libdsv41_megakernel!
+  case "${DSV41_PROSE_PROFILE:-0}" in
+    0|1) ;;
+    *) echo "DSV41_PROSE_PROFILE must be 0 or 1" >&2; exit 2 ;;
+  esac
   JACCL_FLAGS=()
   JACCL_SRCS=()
   if [[ -n "$JACCL_ROOT" ]]; then
@@ -81,6 +85,7 @@ if [[ "$OS" == "Darwin" ]]; then
   xcrun clang++ -std=c++20 -O3 -mcpu=apple-m3 -arch arm64 -fPIC -shared \
     -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
     -I"$SCRIPT_DIR/include" \
+    -DDSV41_PROSE_PROFILE="${DSV41_PROSE_PROFILE:-0}" \
     -DDSV41_DEFAULT_SHADER_PATH="\"$SCRIPT_DIR/shaders/dsv41_megakernel.metal\"" \
     "${JACCL_FLAGS[@]}" \
     -framework Foundation -framework Metal \
